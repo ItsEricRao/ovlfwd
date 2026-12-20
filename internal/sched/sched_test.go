@@ -106,3 +106,24 @@ func TestRouteSwitching(t *testing.T) {
 		t.Fatalf("丢 80%% 的路径应算不通并立刻切走，得到 %q %q", r3.Current, m)
 	}
 }
+
+// 实测的 n2→n4：直连 161（各连接 151–168）、经 n3 149。快 12 ms：超过 max(10, 5%×161)，应切；
+// 只快 8 ms 时不够 10 ms 的底线，不切。
+func TestRouteMarginRealistic(t *testing.T) {
+	s := testCfg("n2").Sched
+	now := time.Unix(1000, 0)
+	r := &Route{Dest: "n4", Paths: []*probe.Path{{Dest: "n4"}, {Dest: "n4", Via: "n3"}}}
+	feed(r, s, map[string]float64{"": 161, "n3": 153}, 120, &now)
+	if r.Current != "" {
+		t.Fatalf("只快 8 ms 不应切，得到 %q", r.Current)
+	}
+	msgs := feed(r, s, map[string]float64{"": 161, "n3": 149}, 120, &now)
+	if r.Current != "n3" || len(msgs) != 1 {
+		t.Fatalf("快 12 ms 应切到经 n3，得到 %q %v", r.Current, msgs)
+	}
+	// 切过去以后，直连要比经 n3 快 10 ms 以上才切回：直连回落到 145 不切
+	feed(r, s, map[string]float64{"": 145, "n3": 149}, 120, &now)
+	if r.Current != "n3" {
+		t.Fatalf("直连只快 4 ms 不应切回，得到 %q", r.Current)
+	}
+}

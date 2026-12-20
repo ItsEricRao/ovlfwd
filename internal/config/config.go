@@ -118,7 +118,7 @@ func (c *Config) Defaults() {
 	setI(&s.HoldS, 10)
 	setI(&s.MinDwellS, 30)
 	setF(&s.MarginMs, 10)
-	setF(&s.MarginRel, 0.1)
+	setF(&s.MarginRel, 0.05) // 10% 时 n2↔n4 经 n3（149 对直连 161）快 12 ms 却不切
 	setF(&s.LossPenaltyMs, 1000)
 	setI(&s.ReassertS, 60)
 	if c.Listen == "" {
