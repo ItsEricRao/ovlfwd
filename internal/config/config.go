@@ -50,6 +50,7 @@ type Config struct {
 	WAN       string      `json:"wan"`
 	ProbePort int         `json:"probe_port"` // UDP 回显端口
 	RelayBase int         `json:"relay_base"` // 中转探测端口 = RelayBase + 目的节点 ID
+	ProxyPort int         `json:"proxy_port"` // PROXY 协议服务的用户态转发端口（TCP，只接 nftables 重定向来的连接）
 	StateDir  string      `json:"state_dir"`
 	Nft       string      `json:"nft"`
 	Nodes     []Node      `json:"nodes"`
@@ -86,6 +87,9 @@ func (c *Config) Defaults() {
 	}
 	if c.RelayBase == 0 {
 		c.RelayBase = 7700
+	}
+	if c.ProxyPort == 0 {
+		c.ProxyPort = 7781
 	}
 	if c.StateDir == "" {
 		c.StateDir = "/var/lib/ovlfwd"
@@ -161,7 +165,7 @@ func (c *Config) IsReserved(proto string, port int) bool {
 	if proto == "udp" && (port == c.ProbePort || (port > c.RelayBase && port <= c.RelayBase+99)) {
 		return true
 	}
-	if proto == "tcp" && port == c.APIPort {
+	if proto == "tcp" && (port == c.APIPort || port == c.ProxyPort) {
 		return true
 	}
 	for _, r := range c.Reserved {

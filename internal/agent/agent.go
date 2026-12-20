@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -35,7 +36,10 @@ type Agent struct {
 	applyErr  string
 	events    []string
 	dirty     bool
-	checkedAt time.Time // 上次检查表是否还在（nftables.service 重启会 flush ruleset）
+	checkedAt time.Time            // 上次检查表是否还在（nftables.service 重启会 flush ruleset）
+	nextHop   map[string]string    // 目的节点 → 当前下一跳（空为直连），PROXY 转发用
+	pconns    map[string]int64     // 服务名 → 经本机 PROXY 转发的当前连接数
+	perrAt    map[string]time.Time // PROXY 转发出错的日志限流
 }
 
 func (a *Agent) logf(f string, args ...any) {
@@ -89,6 +93,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	go a.serveAPI(ctx)
 	go a.syncLoop(ctx)
 	go a.resolveLoop(ctx)
+	go a.runProxy(ctx)
 	a.logf("启动：节点 %s，%d 个目的节点，%d 个服务（版本 %d），API %s", cfg.Self, len(a.routes), len(doc.Services), doc.Revision, cfg.Listen)
 
 	tk := time.NewTicker(time.Duration(cfg.Sched.IntervalMs) * time.Millisecond)
@@ -179,6 +184,7 @@ func (a *Agent) tick(ctx context.Context) {
 		nh[r.Dest] = r.Current
 	}
 	a.states = states
+	a.nextHop = nh
 	in := nft.Input{Cfg: a.cfg, Addrs: a.addrs, Services: a.doc.Services, NextHop: nh}
 	rs := nft.Render(in)
 	need := rs != a.ruleset || a.dirty || now.Sub(a.appliedAt) >= time.Duration(s.ReassertS)*time.Second
@@ -315,8 +321,12 @@ func (a *Agent) State() api.State {
 	for k, v := range a.addrs {
 		ad[k] = v.String()
 	}
+	var pc map[string]int64
+	if len(a.pconns) > 0 {
+		pc = maps.Clone(a.pconns)
+	}
 	return api.State{Node: a.cfg.Self, Time: time.Now(), Revision: a.doc.Revision, Addrs: ad,
-		Routes: a.states, Applied: a.appliedAt, ApplyErr: a.applyErr, Events: append([]string(nil), a.events...)}
+		Routes: a.states, Applied: a.appliedAt, ApplyErr: a.applyErr, Proxy: pc, Events: append([]string(nil), a.events...)}
 }
 
 func (a *Agent) peerClients() map[string]*api.Client {

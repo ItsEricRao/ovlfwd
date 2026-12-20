@@ -56,3 +56,20 @@ func TestValidate(t *testing.T) {
 		t.Errorf("只写 IP 的目标应沿用端口，得到 %v %v", ap, err)
 	}
 }
+
+func TestValidateProxy(t *testing.T) {
+	c := testCfg("n1")
+	bad := []Service{
+		{Name: "a", Owner: "n1", Proto: "udp", Port: 19132, ProxyProtocol: true},
+		{Name: "b", Owner: "n1", Proto: "tcp+udp", Port: 25565, ProxyProtocol: true},
+		{Name: "c", Owner: "n1", Proto: "tcp", Port: 7781},
+	}
+	for _, s := range bad {
+		if err := Validate(Doc{Services: []Service{s}}, c); err == nil {
+			t.Errorf("%+v 应该被拒", s)
+		}
+	}
+	if err := Validate(Doc{Services: []Service{{Name: "mc", Owner: "n1", Proto: "tcp", Port: 25565, ProxyProtocol: true}}}, c); err != nil {
+		t.Errorf("tcp + PROXY 应该通过：%v", err)
+	}
+}

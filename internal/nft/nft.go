@@ -31,6 +31,9 @@ type Input struct {
 //   - 所在节点：公网来的（用户或其他节点转来的）该端口 → 目标（没写目标就是本机）
 //   - 入口：用户来的该端口 → 下一跳（目的节点或中转节点的公网地址，端口不变）
 //   - 中转：其他节点来的该端口 → 直接给所在节点（中转最多一跳，不会绕圈）
+//
+// 打开 PROXY 协议的服务：所在节点和入口把用户来的连接（来源不是其他节点）重定向到本机 ProxyPort，
+// 由 ovlfwd 用户态转发并加 PROXY 头（见 proxy.go）；其他节点转来的连接照旧（头已经在数据里）。
 func Render(in Input) string {
 	c := in.Cfg
 	self := c.Self
@@ -115,7 +118,36 @@ func Render(in Input) string {
 		if tgt.IsValid() {
 			desc += " → " + tgt.String()
 		}
+		if s.ProxyProtocol {
+			desc += "（PROXY 协议）"
+		}
 		w("\t\t# %s，入口 %s", desc, config.JoinNames(s.Entries))
+		if s.ProxyProtocol { // 只有 tcp（services.Validate 保证）
+			pp := fmt.Sprintf("ip saddr != @peers tcp dport %d %s redirect to :%d", s.Port, mark, c.ProxyPort)
+			switch {
+			case s.Owner == self:
+				if tgt.IsValid() {
+					w("\t\tip saddr @peers tcp dport %d %s dnat to %s", s.Port, mark, tgt)
+					snat = append(snat, tgt.Addr().String())
+				} else {
+					w("\t\tip saddr @peers tcp dport %d %s accept", s.Port, mark)
+				}
+				w("\t\t%s", pp)
+			default:
+				oa, ok := in.Addrs[s.Owner]
+				if !ok {
+					w("\t\t# %s 的地址还没解析出来", s.Owner)
+					continue
+				}
+				if selfNode.Relay {
+					w("\t\tip saddr @peers tcp dport %d %s dnat to %s", s.Port, mark, oa)
+				}
+				if s.IsEntry(self) {
+					w("\t\t%s", pp)
+				}
+			}
+			continue
+		}
 		for _, p := range s.Protos() {
 			switch {
 			case s.Owner == self && tgt.IsValid():

@@ -22,6 +22,8 @@ type Service struct {
 	Target   string   `json:"target,omitempty"`  // 空：Owner 本机同一端口；否则 IP:端口（如站点网段里的 VM）
 	Entries  []string `json:"entries,omitempty"` // 空：所有节点都当入口
 	Disabled bool     `json:"disabled,omitempty"`
+	// 入口节点用户态转发并在连接开头加 PROXY v2 头，后端能拿到用户的真实 IP（只支持 tcp；后端要打开 PROXY 协议支持）
+	ProxyProtocol bool `json:"proxy_protocol,omitempty"`
 }
 
 type Doc struct {
@@ -85,6 +87,9 @@ func Validate(d Doc, c *config.Config) error {
 		}
 		if s.Port < 1 || s.Port > 65535 {
 			return fmt.Errorf("%s：端口 %d 不对", s.Name, s.Port)
+		}
+		if s.ProxyProtocol && s.Proto != "tcp" {
+			return fmt.Errorf("%s：PROXY 协议只支持 tcp", s.Name)
 		}
 		for _, p := range s.Protos() {
 			if c.IsReserved(p, s.Port) {

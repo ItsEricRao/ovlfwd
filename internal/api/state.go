@@ -17,6 +17,7 @@ type State struct {
 	Addrs    map[string]string  `json:"addrs"`
 	Routes   []sched.RouteState `json:"routes"`
 	Applied  time.Time          `json:"applied"`
+	Proxy    map[string]int64   `json:"proxy_conns,omitempty"` // 经本机 PROXY 转发的当前连接数
 	ApplyErr string             `json:"apply_err,omitempty"`
 	Events   []string           `json:"events"`
 }

@@ -250,15 +250,20 @@ func (m *model) cloneDoc() services.Doc {
 type svcForm struct {
 	idx    int // 编辑第几个；-1 为新增
 	field  int
-	inputs [6]textinput.Model // 0 名称 1 所在节点（选择） 2 协议（选择） 3 端口 4 目标 5 入口
+	inputs [7]textinput.Model // 0 名称 1 所在节点（选择） 2 协议（选择） 3 端口 4 目标 5 入口 6 PROXY 协议（选择）
 	owners []string
 	owner  int
 	protos []string
 	proto  int
+	pp     int // 0 关 1 开
 	err    string
 }
 
-var formLabels = [6]string{"名称", "所在节点", "协议", "公网端口", "目标", "入口"}
+var formLabels = [7]string{"名称", "所在节点", "协议", "公网端口", "目标", "入口", "PROXY 协议"}
+
+var ppOpts = []string{"关", "开（只限 tcp，后端拿到玩家真实 IP）"}
+
+func isSelector(field int) bool { return field == 1 || field == 2 || field == 6 }
 
 func newForm(cfg *config.Config, s *services.Service, idx int) *svcForm {
 	f := &svcForm{idx: idx, protos: []string{"tcp", "udp", "tcp+udp"}}
@@ -267,7 +272,7 @@ func newForm(cfg *config.Config, s *services.Service, idx int) *svcForm {
 			f.owners = append(f.owners, n.Name)
 		}
 	}
-	ph := [6]string{"如 mc、web", "", "", "1–65535", "留空：所在节点本机同端口；或 192.168.1.20:25565", "留空：所有节点；或 n2,n4"}
+	ph := [7]string{"如 mc、web", "", "", "1–65535", "留空：所在节点本机同端口；或 192.168.1.20:25565", "留空：所有节点；或 n2,n4", ""}
 	for i := range f.inputs {
 		t := textinput.New()
 		t.Placeholder = ph[i]
@@ -282,6 +287,9 @@ func newForm(cfg *config.Config, s *services.Service, idx int) *svcForm {
 		f.inputs[3].SetValue(strconv.Itoa(s.Port))
 		f.inputs[4].SetValue(s.Target)
 		f.inputs[5].SetValue(strings.Join(s.Entries, ","))
+		if s.ProxyProtocol {
+			f.pp = 1
+		}
 	}
 	f.focus()
 	return f
@@ -308,6 +316,8 @@ func (f *svcForm) service(old *services.Service) (services.Service, error) {
 		Proto:  f.protos[f.proto],
 		Port:   port,
 		Target: strings.TrimSpace(f.inputs[4].Value()),
+
+		ProxyProtocol: f.pp == 1,
 	}
 	for _, e := range strings.Split(f.inputs[5].Value(), ",") {
 		if e = strings.TrimSpace(e); e != "" {
@@ -328,11 +338,11 @@ func (m *model) updateForm(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.status = "已取消"
 		return m, nil
 	case "tab", "down":
-		f.field = (f.field + 1) % 6
+		f.field = (f.field + 1) % len(formLabels)
 		f.focus()
 		return m, nil
 	case "shift+tab", "up":
-		f.field = (f.field + 5) % 6
+		f.field = (f.field + len(formLabels) - 1) % len(formLabels)
 		f.focus()
 		return m, nil
 	case "left", "right":
@@ -346,6 +356,9 @@ func (m *model) updateForm(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case 2:
 			f.proto = (f.proto + d + len(f.protos)) % len(f.protos)
+			return m, nil
+		case 6:
+			f.pp = 1 - f.pp
 			return m, nil
 		}
 	case "enter", "ctrl+s":
@@ -377,7 +390,7 @@ func (m *model) updateForm(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.put(d, what)
 	}
-	if f.field == 1 || f.field == 2 {
+	if isSelector(f.field) {
 		return m, nil
 	}
 	var cmd tea.Cmd
@@ -418,7 +431,7 @@ func (m *model) View() string {
 		help = "↑↓ 选择 · a 新增 · e/回车 编辑 · d 删除 · 空格 启用/停用 · tab 切换页面 · q 退出"
 	}
 	if m.form != nil {
-		help = "tab/↑↓ 换栏 · ←→ 选择节点和协议 · 回车 保存 · esc 取消"
+		help = "tab/↑↓ 换栏 · ←→ 选择节点、协议、PROXY 协议 · 回车 保存 · esc 取消"
 	}
 	b.WriteString(stHelp.Render(help))
 	return b.String()
@@ -585,7 +598,7 @@ func (m *model) viewServices() string {
 	if m.docErr != "" {
 		b.WriteString(stErr.Render("读取本机服务表失败："+shorten(m.docErr, 80)) + "\n\n")
 	}
-	cols := []int{14, 8, 9, 7, 24, 16, 6}
+	cols := []int{14, 8, 11, 7, 24, 16, 6}
 	hdr := []string{"名称", "所在", "协议", "端口", "目标", "入口", "状态"}
 	for i, h := range hdr {
 		b.WriteString(stTitle.Render(pad(h, cols[i])))
@@ -604,7 +617,11 @@ func (m *model) viewServices() string {
 		if s.Disabled {
 			state = "停用"
 		}
-		row := []string{s.Name, s.Owner, s.Proto, strconv.Itoa(s.Port), tgt, config.JoinNames(s.Entries), state}
+		proto := s.Proto
+		if s.ProxyProtocol {
+			proto += "+PROXY"
+		}
+		row := []string{s.Name, s.Owner, proto, strconv.Itoa(s.Port), tgt, config.JoinNames(s.Entries), state}
 		var line strings.Builder
 		for j, c := range row {
 			line.WriteString(pad(shorten(c, cols[j]-1), cols[j]))
@@ -621,6 +638,19 @@ func (m *model) viewServices() string {
 	if m.sel < len(m.doc.Services) {
 		s := m.doc.Services[m.sel]
 		b.WriteString("\n" + stTitle.Render(fmt.Sprintf("%s：各入口怎么到 %s", s.Name, s.Owner)) + "\n")
+		if s.ProxyProtocol {
+			var conns []string
+			for _, n := range m.nodeNames() {
+				if st := m.states[n]; st != nil && st.Proxy[s.Name] > 0 {
+					conns = append(conns, fmt.Sprintf("%s %d", n, st.Proxy[s.Name]))
+				}
+			}
+			cs := "无"
+			if len(conns) > 0 {
+				cs = strings.Join(conns, " · ")
+			}
+			b.WriteString(stDim.Render("  PROXY 协议：入口在用户态转发并加 PROXY v2 头，后端要打开 proxy-protocol。当前连接：") + cs + "\n")
+		}
 		for _, n := range m.nodeNames() {
 			var line string
 			switch {
@@ -698,6 +728,8 @@ func (m *model) viewForm() string {
 			v = selector(f.owners, f.owner, i == f.field)
 		case 2:
 			v = selector(f.protos, f.proto, i == f.field)
+		case 6:
+			v = selector(ppOpts, f.pp, i == f.field)
 		default:
 			v = f.inputs[i].View()
 		}
