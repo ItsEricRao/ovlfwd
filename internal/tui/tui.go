@@ -339,7 +339,7 @@ func (m *model) owners() []string {
 func newForm(m *model, s *services.Service, idx int) *svcForm {
 	f := &svcForm{idx: idx, owners: m.owners(), protos: []string{"tcp", "udp", "tcp+udp"}}
 	f.owner = max(0, slices.Index(f.owners, m.cfg.Self))
-	ph := [nFields]string{"如 mc、web", "", "", "1–65535", "留空：所在节点本机同端口；或 192.168.1.4:25565", "留空：所有节点；或 n2,n4", ""}
+	ph := [nFields]string{"如 mc、web", "", "", "1–65535", "留空：本机同端口；或 192.168.1.4:25565", "留空：所有节点；或 n2,n4", ""}
 	for i := range f.inputs {
 		t := textinput.New()
 		t.Prompt = "› "
@@ -347,7 +347,7 @@ func newForm(m *model, s *services.Service, idx int) *svcForm {
 		t.PlaceholderStyle = stDim
 		t.Cursor.Style = lipgloss.NewStyle().Foreground(cAccent)
 		t.CharLimit = 64
-		t.Width = 44
+		t.Width = 48
 		f.inputs[i] = t
 	}
 	if s != nil {
