@@ -25,7 +25,7 @@ type Sched struct {
 	IntervalMs    int     `json:"interval_ms"`     // 探测间隔
 	TimeoutMs     int     `json:"timeout_ms"`      // 等回包的时间，超过记丢失
 	Window        int     `json:"window"`          // 丢包率、不通按最近多少次探测算
-	Flows         int     `json:"flows"`           // 每条路径用几个源端口轮流探测（运营商按连接分路）
+	Flows         int     `json:"flows"`           // 延迟按最近多少次探测算；每次探测用一个新的随机源端口（运营商按连接分路）
 	DownAfter     int     `json:"down_after"`      // 连续丢多少次算不通
 	HoldS         int     `json:"hold_s"`          // 新路径要持续更好多少秒才切
 	MinDwellS     int     `json:"min_dwell_s"`     // 切换后多少秒内不因"更快"再切
@@ -112,8 +112,8 @@ func (c *Config) Defaults() {
 	setI(&s.IntervalMs, 1000)
 	setI(&s.TimeoutMs, 1000)
 	setI(&s.Window, 10)
-	setI(&s.Flows, 8)
-	s.Flows = min(s.Flows, 64)
+	setI(&s.Flows, 32)
+	s.Flows = min(s.Flows, 600)
 	setI(&s.DownAfter, 3)
 	setI(&s.HoldS, 10)
 	setI(&s.MinDwellS, 30)

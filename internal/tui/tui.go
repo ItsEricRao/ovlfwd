@@ -688,7 +688,7 @@ func fmtMs(v float64) string {
 	return fmt.Sprintf("%.0f", v)
 }
 
-// cell 显示一条路径的延迟：各流中位数（丢包率），按延迟着色；不同连接之间差得多时后面加 ±（最慢 − 最快）/ 2。
+// cell 显示一条路径的延迟估计（丢包率），按延迟着色；不同连接之间差得多时后面加 ±。
 func cell(p probe.Stats) string {
 	switch p.State {
 	case "down":
@@ -714,10 +714,10 @@ func cell(p probe.Stats) string {
 	return c + stDim.Render(spread(p))
 }
 
-// spread 是不同连接（源端口）之间的差别，差得不多时为空。
+// spread 是不同连接（源端口）之间的差别：(90% 分位 − 10% 分位) / 2，差得不多时为空。
 func spread(p probe.Stats) string {
-	if p.Min >= 0 && p.Max-p.Min >= 4 {
-		return fmt.Sprintf("±%.0f", math.Ceil((p.Max-p.Min)/2))
+	if p.Lo > 0 && p.Hi-p.Lo >= 4 {
+		return fmt.Sprintf("±%.0f", math.Ceil((p.Hi-p.Lo)/2))
 	}
 	return ""
 }
@@ -776,8 +776,8 @@ func (m *model) viewMatrix() string {
 	b.WriteString("\n" + stGood.Render("●") + stDim.Render(" <150  ") + stWarn.Render("●") + stDim.Render(" 150–250 或有丢包  ") +
 		stBad.Render("●") + stDim.Render(" ≥250 或丢包 ≥10%  ") + stKey.Render("*") + stDim.Render(" 走中转  ") +
 		stBad.Render("断") + stDim.Render(" 不通"))
-	b.WriteString("\n" + stDim.Render("±N  运营商按连接分路：不同连接之间相差约 2N ms，数字是各源端口的中位数"))
-	out := m.panel(fmt.Sprintf("直连往返延迟 · ms · 行 → 列 · %d 个源端口轮流探测", m.cfg.Sched.Flows), b.String()) + "\n"
+	b.WriteString("\n" + stDim.Render("±N  运营商按连接分路：大多数连接落在 数字±N 以内"))
+	out := m.panel(fmt.Sprintf("直连往返延迟 · ms · 行 → 列 · 最近 %d 个连接的平均", m.cfg.Sched.Flows), b.String()) + "\n"
 
 	var r strings.Builder
 	any := false

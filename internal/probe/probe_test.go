@@ -2,8 +2,8 @@ package probe
 
 import (
 	"context"
-	"encoding/binary"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"sync"
@@ -13,67 +13,73 @@ import (
 	"github.com/ItsEricRao/ovlfwd/internal/config"
 )
 
-// 8 个流：6 个在快档 220、2 个在慢档 230（像实测的 n2↔n5 两档）。
-func TestPathFlowStats(t *testing.T) {
+// 两档线路（像实测的 n2↔n5：约 3/4 的连接 220、1/4 的连接 230），每次探测是一个随机连接。
+func TestPathEstimate(t *testing.T) {
 	s := testCfg("n1").Sched
-	if s.Flows != 8 {
-		t.Fatalf("默认应 8 个流，得到 %d", s.Flows)
+	if s.Flows != 32 {
+		t.Fatalf("默认应按最近 32 次算，得到 %d", s.Flows)
 	}
-	p := &Path{Dest: "n5", Via: "n2"}
-	lane := func(f int) float64 {
-		if f >= 6 {
+	r := rand.New(rand.NewPCG(1, 2))
+	lane := func() float64 {
+		if r.IntN(4) == 0 {
 			return 230
 		}
 		return 220
 	}
-	for range 3 {
-		for f := range 8 {
-			p.AddFlow(f, lane(f), s)
+	p := &Path{Dest: "n5", Via: "n2"}
+	var lo, hi float64 = 999, 0
+	for i := range 600 { // 10 分钟：估计值要一直稳定，不在两档之间跳
+		p.Add(lane(), s)
+		if i >= s.Flows {
+			m := p.Stats(s).Median
+			lo, hi = min(lo, m), max(hi, m)
 		}
 	}
+	if lo < 220 || hi > 226 { // 只在快档一侧小幅浮动，不会像中位数那样跳到 230 那一档
+		t.Fatalf("两档线路的估计值应稳定在 220–226，实际在 %.1f–%.1f 之间", lo, hi)
+	}
 	st := p.Stats(s)
-	if st.State != "up" || st.Median != 220 || st.Min != 220 || st.Max != 230 || st.Flows != 8 || st.Loss != 0 {
+	if st.State != "up" || st.Lo != 220 || st.Hi != 230 || st.Flows != 32 || st.Loss != 0 {
 		t.Fatalf("统计不对：%+v", st)
 	}
 
-	// 某个流偶尔一次尖峰：中位数不动，最慢值跟着变
-	p.AddFlow(0, 500, s)
-	if st = p.Stats(s); st.Median != 220 || st.Max != 500 {
-		t.Fatalf("单个流的尖峰不应影响中位数：%+v", st)
-	}
-	p.AddFlow(1, 220, s)
-
-	// 整条线路一起变慢 220 → 320：流 0–4 换到新值（5 次探测）后中位数就跟上
-	for f := range 4 {
-		p.AddFlow(f, 320, s)
-	}
-	if st = p.Stats(s); st.Median >= 320 {
-		t.Fatalf("只有 4/8 个流变慢时中位数还不该到 320：%+v", st)
-	}
-	p.AddFlow(4, 320, s)
-	if st = p.Stats(s); st.Median != 320 {
-		t.Fatalf("5/8 个流变慢后中位数应为 320：%+v", st)
+	// 偶尔一次尖峰：被截掉，估计值几乎不动
+	before := p.Stats(s).Median
+	p.Add(900, s)
+	if d := p.Stats(s).Median - before; math.Abs(d) > 1 {
+		t.Fatalf("单次尖峰不应明显影响估计值，变化 %.1f", d)
 	}
 
-	// 一个流一直丢包：丢包率按最近 Window 次算；它的旧读数留够 2 轮（16 次）后不再参与
+	// 整条线路一起变慢 +100 ms：10 次探测后估计值已经上去一截，32 次后完全跟上
 	q := &Path{Dest: "n5"}
-	nan := math.NaN()
-	for i := range 32 {
-		f := i % 8
-		v := lane(f)
-		if f == 7 && i >= 8 {
-			v = nan
-		}
-		q.AddFlow(f, v, s)
+	for range 32 {
+		q.Add(220, s)
 	}
-	st = q.Stats(s)
-	if st.Flows != 7 || st.Max != 230 || math.Abs(st.Loss-0.2) > 1e-9 { // 最近 10 次里流 7 出现两次
-		t.Fatalf("一直丢包的流应被剔除、丢包率 20%%：%+v", st)
+	for range 10 {
+		q.Add(320, s)
+	}
+	if m := q.Stats(s).Median; m < 240 || m > 260 {
+		t.Fatalf("变慢 10 次后估计值应在 240–260，得到 %.1f", m)
+	}
+	for range 22 {
+		q.Add(320, s)
+	}
+	if m := q.Stats(s).Median; m != 320 {
+		t.Fatalf("变慢 32 次后估计值应为 320，得到 %.1f", m)
+	}
+
+	// 丢包率、不通仍按最近 10 次算
+	nan := math.NaN()
+	for range 3 {
+		q.Add(nan, s)
+	}
+	if st := q.Stats(s); st.State != "down" || math.Abs(st.Loss-0.3) > 1e-9 || st.Median != 320 {
+		t.Fatalf("连丢 3 次应算不通、丢包 30%%，估计值不受丢包影响：%+v", st)
 	}
 }
 
-// 真实 socket：探测确实轮流用了 Flows 个不同的源端口，回包按流记账。
-func TestProbeUsesFlows(t *testing.T) {
+// 真实 socket：每次探测都换一个新的源端口。
+func TestProbeFreshPorts(t *testing.T) {
 	srv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +94,7 @@ func TestProbeUsesFlows(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if n == probeLen && [4]byte(buf[:4]) == probeMagic && binary.BigEndian.Uint64(buf[4:]) > 0 {
+			if n == probeLen && [4]byte(buf[:4]) == probeMagic {
 				mu.Lock()
 				ports[from.Port()]++
 				mu.Unlock()
@@ -97,14 +103,14 @@ func TestProbeUsesFlows(t *testing.T) {
 		}
 	}()
 	s := testCfg("n1").Sched
-	s.IntervalMs, s.TimeoutMs, s.Flows = 10, 200, 4
+	s.IntervalMs, s.TimeoutMs = 10, 200
 	p := &Path{Dest: "x"}
 	p.SetAddr(netip.MustParseAddrPort(srv.LocalAddr().String()))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { p.Run(ctx, s); close(done) }()
 	deadline := time.Now().Add(3 * time.Second)
-	for p.Stats(s).Flows < 4 && time.Now().Before(deadline) {
+	for p.Stats(s).Flows < 20 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	cancel()
@@ -112,8 +118,8 @@ func TestProbeUsesFlows(t *testing.T) {
 	st := p.Stats(s)
 	mu.Lock()
 	defer mu.Unlock()
-	if len(ports) != 4 || st.Flows != 4 || st.State != "up" {
-		t.Fatalf("应看到 4 个源端口、4 个流有读数：端口 %v，统计 %+v", ports, st)
+	if st.Flows < 20 || len(ports) < 18 || st.State != "up" {
+		t.Fatalf("20 次探测应用了约 20 个不同源端口：端口 %d 个，统计 %+v", len(ports), st)
 	}
 }
 
