@@ -269,7 +269,7 @@ func (a *Agent) serveAPI(ctx context.Context) {
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { <-ctx.Done(); srv.Close() }()
 	for ctx.Err() == nil {
-		ln, err := net.Listen("tcp", a.cfg.Listen)
+		ln, err := net.Listen("tcp4", a.cfg.Listen) // 只听 IPv4：防火墙规则和节点地址都是 IPv4
 		if err != nil {
 			a.logf("API 监听 %s 失败：%v，10 秒后重试", a.cfg.Listen, err)
 			select {
