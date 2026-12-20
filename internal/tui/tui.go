@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -687,7 +688,7 @@ func fmtMs(v float64) string {
 	return fmt.Sprintf("%.0f", v)
 }
 
-// cell 显示一条路径的延迟：中位数（丢包率），按延迟着色。
+// cell 显示一条路径的延迟：各流中位数（丢包率），按延迟着色；不同连接之间差得多时后面加 ±（最慢 − 最快）/ 2。
 func cell(p probe.Stats) string {
 	switch p.State {
 	case "down":
@@ -701,14 +702,24 @@ func cell(p probe.Stats) string {
 	if p.Loss > 0 {
 		s += fmt.Sprintf("(%.0f%%)", p.Loss*100)
 	}
+	var c string
 	switch {
 	case p.Loss >= 0.1 || p.Median >= 250:
-		return stBad.Render(s)
+		c = stBad.Render(s)
 	case p.Loss > 0 || p.Median >= 150:
-		return stWarn.Render(s)
+		c = stWarn.Render(s)
 	default:
-		return stGood.Render(s)
+		c = stGood.Render(s)
 	}
+	return c + stDim.Render(spread(p))
+}
+
+// spread 是不同连接（源端口）之间的差别，差得不多时为空。
+func spread(p probe.Stats) string {
+	if p.Min >= 0 && p.Max-p.Min >= 4 {
+		return fmt.Sprintf("±%.0f", math.Ceil((p.Max-p.Min)/2))
+	}
+	return ""
 }
 
 func (m *model) nodeNames() []string {
@@ -729,7 +740,7 @@ func (m *model) nodeStyle(n string) lipgloss.Style {
 func (m *model) viewMatrix() string {
 	var b strings.Builder
 	ns := m.nodeNames()
-	const cw = 11
+	const cw = 13
 	b.WriteString(pad("", 6))
 	for _, to := range ns {
 		b.WriteString(lpad(stHead.Render(to), cw))
@@ -765,7 +776,8 @@ func (m *model) viewMatrix() string {
 	b.WriteString("\n" + stGood.Render("●") + stDim.Render(" <150  ") + stWarn.Render("●") + stDim.Render(" 150–250 或有丢包  ") +
 		stBad.Render("●") + stDim.Render(" ≥250 或丢包 ≥10%  ") + stKey.Render("*") + stDim.Render(" 走中转  ") +
 		stBad.Render("断") + stDim.Render(" 不通"))
-	out := m.panel("直连往返延迟 · ms · 行 → 列 · 最近 10 次中位数", b.String()) + "\n"
+	b.WriteString("\n" + stDim.Render("±N  运营商按连接分路：不同连接之间相差约 2N ms，数字是各源端口的中位数"))
+	out := m.panel(fmt.Sprintf("直连往返延迟 · ms · 行 → 列 · %d 个源端口轮流探测", m.cfg.Sched.Flows), b.String()) + "\n"
 
 	var r strings.Builder
 	any := false
@@ -781,8 +793,8 @@ func (m *model) viewMatrix() string {
 			any = true
 			cur := pathOf(rt, rt.Current)
 			line := pad(m.nodeStyle(from).Render(from), 5) + stDim.Render("→ ") + pad(m.nodeStyle(rt.Dest).Render(rt.Dest), 5) +
-				pad(stKey.Render(sched.Label(rt.Current)), 9) + pad(cell(cur)+stDim.Render(" ms"), 10) +
-				stDim.Render("直连 "+fmtMs(rt.Paths[0].Median)+" ms")
+				pad(stKey.Render(sched.Label(rt.Current)), 9) + pad(cell(cur)+stDim.Render(" ms"), 12) +
+				stDim.Render("直连 "+fmtMs(rt.Paths[0].Median)+spread(rt.Paths[0])+" ms")
 			if rt.SinceS >= 0 {
 				line += stDim.Render(" · 已 " + dur(rt.SinceS))
 			}
@@ -915,7 +927,7 @@ func (m *model) viewServices() string {
 			cur := pathOf(*r, r.Current)
 			line = pad(stKey.Render(sched.Label(r.Current)), 9) + cell(cur) + stDim.Render(" ms")
 			if r.Current != "" {
-				line += stDim.Render(fmt.Sprintf("（直连 %s ms）", fmtMs(r.Paths[0].Median)))
+				line += stDim.Render(fmt.Sprintf("（直连 %s%s ms）", fmtMs(r.Paths[0].Median), spread(r.Paths[0])))
 			}
 			var alts []string
 			for _, p := range r.Paths {

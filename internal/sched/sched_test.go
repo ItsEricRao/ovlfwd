@@ -28,7 +28,7 @@ func feed(r *Route, s config.Sched, vals map[string]float64, n int, now *time.Ti
 	var msgs []string
 	for range n {
 		for _, p := range r.Paths {
-			p.Add(vals[p.Via], s.Window)
+			p.Add(vals[p.Via], s)
 		}
 		*now = now.Add(time.Second)
 		if m, _ := r.Tick(*now, s); m != "" {
@@ -85,8 +85,8 @@ func TestRouteSwitching(t *testing.T) {
 		if i%3 == 0 {
 			v = nan
 		}
-		r2.Paths[0].Add(140, s.Window)
-		r2.Paths[1].Add(v, s.Window)
+		r2.Paths[0].Add(140, s)
+		r2.Paths[1].Add(v, s)
 	}
 	now = now.Add(time.Hour)
 	for range s.HoldS + 2 {
@@ -99,8 +99,8 @@ func TestRouteSwitching(t *testing.T) {
 	// 丢 80% 但最后 3 次不全丢：窗口满了成功不到 3 次，也要算不通、立刻切走
 	r3 := &Route{Dest: "n1", Paths: []*probe.Path{{Dest: "n1"}, {Dest: "n1", Via: "n2"}}, Current: "n2"}
 	for _, v := range []float64{nan, nan, nan, nan, 100, nan, nan, nan, 100, nan} {
-		r3.Paths[0].Add(140, s.Window)
-		r3.Paths[1].Add(v, s.Window)
+		r3.Paths[0].Add(140, s)
+		r3.Paths[1].Add(v, s)
 	}
 	if m, _ := r3.Tick(now.Add(time.Hour), s); r3.Current != "" || !strings.Contains(m, "不通") {
 		t.Fatalf("丢 80%% 的路径应算不通并立刻切走，得到 %q %q", r3.Current, m)
