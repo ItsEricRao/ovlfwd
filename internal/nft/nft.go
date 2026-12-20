@@ -96,6 +96,8 @@ func Render(in Input) string {
 	w("\t\tfib daddr type != local return")
 	w("\t\t# 探测：其他节点来的回显；中转探测（RelayBase+目的 ID）转给目的节点")
 	w("\t\tip saddr @peers udp dport %d %s", c.ProbePort, mark)
+	w("\t\t# 内网 API（带签名）：只放行其他节点")
+	w("\t\tip saddr @peers tcp dport %d %s", c.APIPort, mark)
 	if selfNode.Relay {
 		for _, n := range c.Nodes {
 			if a, ok := in.Addrs[n.Name]; ok && n.Name != self {

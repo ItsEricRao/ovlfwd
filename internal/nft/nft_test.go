@@ -84,7 +84,7 @@ func TestRenderRoles(t *testing.T) {
 	// n3：不当中转，只当 mc 的入口；voice 不以 n3 为入口
 	c = testCfg("n3")
 	rs = Render(Input{Cfg: c, Addrs: addrs(c), Services: svcs, NextHop: map[string]string{}})
-	if strings.Contains(rs, "ip saddr @peers tcp dport") || strings.Contains(rs, "dport 7701") {
+	if strings.Contains(rs, "ip saddr @peers tcp dport 25565") || strings.Contains(rs, "dport 7701") {
 		t.Errorf("n3 不当中转，不应有中转规则\n%s", rs)
 	}
 	if !strings.Contains(rs, "tcp dport 25565 ct mark set 0x6f766c66 jump to_n1") || strings.Contains(rs, "dport 9987") {
@@ -92,5 +92,8 @@ func TestRenderRoles(t *testing.T) {
 	}
 	if !strings.Contains(rs, "ip saddr @peers udp dport 7777 ct mark set 0x6f766c66") {
 		t.Errorf("回显端口应只对其他节点放行")
+	}
+	if !strings.Contains(rs, "ip saddr @peers tcp dport 7780 ct mark set 0x6f766c66\n") {
+		t.Errorf("API 端口应只对其他节点放行")
 	}
 }

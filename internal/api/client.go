@@ -21,22 +21,48 @@ type Client struct {
 	HTTP  *http.Client
 }
 
+// Host 是访问某个节点 API 的地址：本机用监听地址（0.0.0.0 时用 127.0.0.1）；
+// 其他节点有内网地址就用内网，否则用公网地址（域名由 HTTP 客户端按 IPv4 解析）。
+func Host(c *config.Config, n config.Node) string {
+	if n.Name == c.Self {
+		h, _, err := net.SplitHostPort(c.Listen)
+		if err != nil || h == "" || h == "0.0.0.0" || h == "::" {
+			return "127.0.0.1"
+		}
+		return h
+	}
+	if n.Overlay != "" {
+		return n.Overlay
+	}
+	if n.Public == "-" {
+		return ""
+	}
+	return n.Public
+}
+
+var tcp4Transport = &http.Transport{
+	DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp4", addr)
+	},
+	MaxIdleConnsPerHost: 2,
+	IdleConnTimeout:     60 * time.Second,
+}
+
 func NewClient(c *config.Config, n config.Node) *Client {
-	return &Client{Node: n.Name, Base: "http://" + net.JoinHostPort(n.Overlay, fmt.Sprint(c.APIPort)), Token: c.Token,
-		HTTP: &http.Client{Timeout: 5 * time.Second}}
+	return &Client{Node: n.Name, Base: "http://" + net.JoinHostPort(Host(c, n), fmt.Sprint(c.APIPort)), Token: c.Token,
+		HTTP: &http.Client{Timeout: 5 * time.Second, Transport: tcp4Transport}}
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, from string, out any) error {
-	var rd io.Reader
+	var raw []byte
 	if body != nil {
-		b, _ := json.Marshal(body)
-		rd = bytes.NewReader(b)
+		raw, _ = json.Marshal(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, rd)
+	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	Sign(c.Token, req, raw, time.Now())
 	if from != "" {
 		req.Header.Set("X-Ovlfwd-From", from)
 	}

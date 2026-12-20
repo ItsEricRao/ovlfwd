@@ -15,9 +15,9 @@ import (
 type Node struct {
 	Name    string `json:"name"`
 	ID      int    `json:"id"`
-	Public  string `json:"public"`  // 公网 IPv4 或域名；空表示不参与转发
-	Overlay string `json:"overlay"` // 内网 loopback，API 走这个地址
-	Relay   bool   `json:"relay"`   // 能否给别的节点当中转
+	Public  string `json:"public"`            // 公网 IPv4 或域名；空表示不参与转发
+	Overlay string `json:"overlay,omitempty"` // 内网地址（可选）；不填时 API 走公网地址
+	Relay   bool   `json:"relay"`             // 能否给别的节点当中转
 }
 
 // Sched 是选路参数。
@@ -117,6 +117,9 @@ func (c *Config) Defaults() {
 	if c.Listen == "" {
 		if n := c.Node(c.Self); n != nil && n.Overlay != "" {
 			c.Listen = net.JoinHostPort(n.Overlay, fmt.Sprint(c.APIPort))
+		} else {
+			// 没有内网：监听所有地址，防火墙只放行其他节点来的（见 nft.go 的 ct mark）和本机
+			c.Listen = net.JoinHostPort("0.0.0.0", fmt.Sprint(c.APIPort))
 		}
 	}
 }

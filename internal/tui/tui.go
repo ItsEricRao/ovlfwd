@@ -82,7 +82,7 @@ type model struct {
 func Run(cfg *config.Config) error {
 	m := &model{cfg: cfg, states: map[string]*api.State{}, errs: map[string]string{}}
 	for _, n := range cfg.Nodes {
-		if n.Overlay == "" {
+		if api.Host(cfg, n) == "" {
 			continue
 		}
 		c := api.NewClient(cfg, n)
@@ -92,7 +92,7 @@ func Run(cfg *config.Config) error {
 		}
 	}
 	if m.local == nil {
-		return fmt.Errorf("本机 %s 没有 overlay 地址", cfg.Self)
+		return fmt.Errorf("找不到本机 %s 的 API 地址", cfg.Self)
 	}
 	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	return err

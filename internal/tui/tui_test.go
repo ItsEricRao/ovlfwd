@@ -2,11 +2,13 @@ package tui
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -37,8 +39,9 @@ type fakeAgent struct {
 func (f *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if r.Header.Get("Authorization") != "Bearer t" {
-		http.Error(w, "unauthorized", 401)
+	body, _ := io.ReadAll(r.Body)
+	if err := api.Verify("t", r, body, time.Now()); err != nil {
+		http.Error(w, "unauthorized: "+err.Error(), 401)
 		return
 	}
 	switch r.Method {
@@ -46,7 +49,7 @@ func (f *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		api.WriteJSON(w, 200, f.doc)
 	case "PUT":
 		var d services.Doc
-		json.NewDecoder(r.Body).Decode(&d)
+		json.Unmarshal(body, &d)
 		if err := services.Validate(d, f.cfg); err != nil {
 			http.Error(w, err.Error(), 400)
 			return

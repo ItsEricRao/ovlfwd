@@ -1,16 +1,16 @@
 package agent
 
 import (
+	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 
@@ -214,11 +214,16 @@ func (a *Agent) tick(ctx context.Context) {
 
 func (a *Agent) auth(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if a.cfg.Token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(a.cfg.Token)) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		if err := api.Verify(a.cfg.Token, r, body, time.Now()); err != nil {
+			http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
 		h(w, r)
 	}
 }
@@ -317,7 +322,7 @@ func (a *Agent) State() api.State {
 func (a *Agent) peerClients() map[string]*api.Client {
 	m := map[string]*api.Client{}
 	for _, n := range a.cfg.Nodes {
-		if n.Name != a.cfg.Self && n.Overlay != "" {
+		if n.Name != a.cfg.Self && api.Host(a.cfg, n) != "" {
 			m[n.Name] = api.NewClient(a.cfg, n)
 		}
 	}
