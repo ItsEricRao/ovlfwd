@@ -9,8 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/huh"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/ItsEricRao/ovlfwd/internal/api"
@@ -20,17 +21,35 @@ import (
 	"github.com/ItsEricRao/ovlfwd/internal/services"
 )
 
+// 配色沿用 Charm（gum、huh）的紫粉风格。终端不支持颜色时 lipgloss 自动退化成纯文本。
 var (
-	stTitle  = lipgloss.NewStyle().Bold(true)
-	stTabOn  = lipgloss.NewStyle().Bold(true).Reverse(true).Padding(0, 1)
-	stTabOff = lipgloss.NewStyle().Padding(0, 1).Faint(true)
-	stDim    = lipgloss.NewStyle().Faint(true)
-	stGood   = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
-	stWarn   = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
-	stBad    = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
-	stSel    = lipgloss.NewStyle().Reverse(true)
-	stErr    = lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Bold(true)
-	stHelp   = lipgloss.NewStyle().Faint(true)
+	cPurple = lipgloss.Color("99")
+	cPink   = lipgloss.Color("212")
+	cCream  = lipgloss.Color("230")
+	cGray   = lipgloss.Color("245")
+	cLine   = lipgloss.Color("238")
+	cGreen  = lipgloss.Color("42")
+	cYellow = lipgloss.Color("214")
+	cRed    = lipgloss.Color("203")
+
+	stBrand  = lipgloss.NewStyle().Bold(true).Foreground(cCream).Background(cPurple).Padding(0, 1)
+	stTabOn  = lipgloss.NewStyle().Bold(true).Foreground(cCream).Background(cPink).Padding(0, 1)
+	stTabOff = lipgloss.NewStyle().Foreground(cGray).Padding(0, 1)
+	stTitle  = lipgloss.NewStyle().Bold(true).Foreground(cPink)
+	stHead   = lipgloss.NewStyle().Bold(true).Foreground(cPurple)
+	stBold   = lipgloss.NewStyle().Bold(true)
+	stDim    = lipgloss.NewStyle().Foreground(cGray)
+	stRule   = lipgloss.NewStyle().Foreground(cLine)
+	stGood   = lipgloss.NewStyle().Foreground(cGreen)
+	stWarn   = lipgloss.NewStyle().Foreground(cYellow)
+	stBad    = lipgloss.NewStyle().Foreground(cRed)
+	stErr    = lipgloss.NewStyle().Foreground(cRed).Bold(true)
+	stKey    = lipgloss.NewStyle().Foreground(cPink).Bold(true)
+	stBadge  = lipgloss.NewStyle().Bold(true).Foreground(cCream).Background(cPink).Padding(0, 1)
+	stPanel  = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(cLine).Padding(0, 1)
+	stDanger = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(cRed).Padding(0, 1)
+
+	nodeColors = []lipgloss.Color{"99", "212", "42", "214", "81", "203", "141"}
 )
 
 func pad(s string, n int) string {
@@ -63,6 +82,14 @@ type putMsg struct {
 	what string
 }
 
+type statusKind int
+
+const (
+	stInfo statusKind = iota
+	stOK
+	stFail
+)
+
 type model struct {
 	cfg     *config.Config
 	clients []*api.Client
@@ -76,6 +103,7 @@ type model struct {
 	form    *svcForm
 	confirm bool
 	status  string
+	skind   statusKind
 	w, h    int
 }
 
@@ -133,10 +161,18 @@ func (m *model) put(d services.Doc, what string) tea.Cmd {
 	}
 }
 
+func (m *model) setStatus(k statusKind, f string, a ...any) {
+	m.skind, m.status = k, fmt.Sprintf(f, a...)
+}
+
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
+		if m.form != nil {
+			return m.updateForm(msg)
+		}
+		return m, nil
 	case tickMsg:
 		return m, tea.Batch(m.fetchAll(), tick())
 	case stateMsg:
@@ -146,6 +182,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			delete(m.errs, msg.node)
 			m.states[msg.node] = msg.st
 		}
+		return m, nil
 	case docMsg:
 		if msg.err != nil {
 			m.docErr = msg.err.Error()
@@ -153,28 +190,35 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.docErr = ""
 			m.doc = *msg.doc
 		}
+		return m, nil
 	case putMsg:
 		switch {
 		case errors.Is(msg.err, api.ErrStale):
 			m.doc = *msg.doc
-			m.status = "服务表刚被别处改过，已刷新，请重新操作"
+			if m.form != nil {
+				return m, m.reopenForm("服务表刚被别处改过，已刷新，请再保存一次")
+			}
+			m.setStatus(stFail, "服务表刚被别处改过，已刷新，请重新操作")
 		case msg.err != nil:
 			if m.form != nil {
-				m.form.err = msg.err.Error()
-				return m, nil
+				return m, m.reopenForm(msg.err.Error())
 			}
-			m.status = "保存失败：" + msg.err.Error()
+			m.setStatus(stFail, "保存失败：%v", msg.err)
 		default:
 			m.doc = *msg.doc
 			m.form = nil
-			m.status = fmt.Sprintf("%s，版本 %d，正在同步到其他节点", msg.what, msg.doc.Revision)
+			m.setStatus(stOK, "%s，版本 %d，正在同步到其他节点", msg.what, msg.doc.Revision)
 		}
+		return m, nil
 	case tea.KeyMsg:
 		m.sel = min(m.sel, max(0, len(m.doc.Services)-1)) // 服务表可能被别处改短了
 		if m.form != nil {
 			return m.updateForm(msg)
 		}
 		return m.updateKeys(msg)
+	}
+	if m.form != nil { // huh 内部的消息（换栏、光标闪烁等）
+		return m.updateForm(msg)
 	}
 	return m, nil
 }
@@ -189,15 +233,15 @@ func (m *model) updateKeys(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.sel = max(0, m.sel-1)
 			return m, m.put(d, "已删除 "+name)
 		}
-		m.status = "已取消"
+		m.setStatus(stInfo, "已取消")
 		return m, nil
 	}
 	switch k.String() {
 	case "q", "ctrl+c":
 		return m, tea.Quit
-	case "tab":
+	case "tab", "right", "l":
 		m.tab = (m.tab + 1) % 3
-	case "shift+tab":
+	case "shift+tab", "left", "h":
 		m.tab = (m.tab + 2) % 3
 	case "1", "2", "3":
 		m.tab = int(k.String()[0] - '1')
@@ -207,18 +251,16 @@ func (m *model) updateKeys(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.sel = min(max(0, len(m.doc.Services)-1), m.sel+1)
 	case "a":
 		m.tab = 1
-		m.form = newForm(m.cfg, nil, -1)
-		m.status = ""
+		return m, m.openForm(nil, -1)
 	case "e", "enter":
 		if m.tab == 1 && m.sel < len(m.doc.Services) {
 			s := m.doc.Services[m.sel]
-			m.form = newForm(m.cfg, &s, m.sel)
-			m.status = ""
+			return m, m.openForm(&s, m.sel)
 		}
 	case "d", "delete":
 		if m.tab == 1 && m.sel < len(m.doc.Services) {
 			m.confirm = true
-			m.status = fmt.Sprintf("删除 %s？按 y 确认，其他键取消", m.doc.Services[m.sel].Name)
+			m.status = ""
 		}
 	case " ":
 		if m.tab == 1 && m.sel < len(m.doc.Services) {
@@ -230,7 +272,7 @@ func (m *model) updateKeys(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				what = "已停用 " + s.Name
 			}
 			if err := services.Validate(d, m.cfg); err != nil {
-				m.status = "不能启用：" + err.Error()
+				m.setStatus(stFail, "不能启用：%v", err)
 				return m, nil
 			}
 			return m, m.put(d, what)
@@ -245,84 +287,144 @@ func (m *model) cloneDoc() services.Doc {
 	return d
 }
 
-// ---------- 表单 ----------
+// ---------- 表单（huh） ----------
+
+type formVals struct {
+	Name, Owner, Proto, Port, Target, Entries string
+	PP                                        bool
+}
 
 type svcForm struct {
 	idx    int // 编辑第几个；-1 为新增
-	field  int
-	inputs [7]textinput.Model // 0 名称 1 所在节点（选择） 2 协议（选择） 3 端口 4 目标 5 入口 6 PROXY 协议（选择）
-	owners []string
-	owner  int
-	protos []string
-	proto  int
-	pp     int // 0 关 1 开
-	err    string
+	v      *formVals
+	f      *huh.Form
+	err    string // 整表校验或保存失败的原因
+	saving bool
 }
 
-var formLabels = [7]string{"名称", "所在节点", "协议", "公网端口", "目标", "入口", "PROXY 协议"}
-
-var ppOpts = []string{"关", "开（只限 tcp，后端拿到玩家真实 IP）"}
-
-func isSelector(field int) bool { return field == 1 || field == 2 || field == 6 }
-
-func newForm(cfg *config.Config, s *services.Service, idx int) *svcForm {
-	f := &svcForm{idx: idx, protos: []string{"tcp", "udp", "tcp+udp"}}
-	for _, n := range cfg.Nodes {
+func (m *model) owners() []string {
+	var os []string
+	for _, n := range m.cfg.Nodes {
 		if n.Public != "" && n.Public != "-" {
-			f.owners = append(f.owners, n.Name)
+			os = append(os, n.Name)
 		}
 	}
-	ph := [7]string{"如 mc、web", "", "", "1–65535", "留空：所在节点本机同端口；或 192.168.1.20:25565", "留空：所有节点；或 n2,n4", ""}
-	for i := range f.inputs {
-		t := textinput.New()
-		t.Placeholder = ph[i]
-		t.CharLimit = 64
-		t.Width = 48
-		f.inputs[i] = t
+	return os
+}
+
+func (m *model) openForm(s *services.Service, idx int) tea.Cmd {
+	v := &formVals{Proto: "tcp"}
+	if os := m.owners(); slices.Contains(os, m.cfg.Self) {
+		v.Owner = m.cfg.Self
+	} else if len(os) > 0 {
+		v.Owner = os[0]
 	}
 	if s != nil {
-		f.inputs[0].SetValue(s.Name)
-		f.owner = max(0, slices.Index(f.owners, s.Owner))
-		f.proto = max(0, slices.Index(f.protos, s.Proto))
-		f.inputs[3].SetValue(strconv.Itoa(s.Port))
-		f.inputs[4].SetValue(s.Target)
-		f.inputs[5].SetValue(strings.Join(s.Entries, ","))
-		if s.ProxyProtocol {
-			f.pp = 1
+		*v = formVals{Name: s.Name, Owner: s.Owner, Proto: s.Proto, Port: strconv.Itoa(s.Port),
+			Target: s.Target, Entries: strings.Join(s.Entries, ","), PP: s.ProxyProtocol}
+	}
+	m.form = &svcForm{idx: idx, v: v}
+	m.form.f = m.buildForm(v)
+	m.status = ""
+	return m.form.f.Init()
+}
+
+func (m *model) reopenForm(e string) tea.Cmd {
+	f := m.form
+	f.err, f.saving = e, false
+	f.f = m.buildForm(f.v)
+	return f.f.Init()
+}
+
+func validName(s string) error {
+	if !services.NameRe.MatchString(strings.TrimSpace(s)) {
+		return errors.New("只能用小写字母、数字和 -，最长 24 个字符")
+	}
+	return nil
+}
+
+func (m *model) validPort(v *formVals, s string) error {
+	p, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || p < 1 || p > 65535 {
+		return errors.New("填 1–65535 的数字")
+	}
+	for _, pr := range (services.Service{Proto: v.Proto}).Protos() {
+		if m.cfg.IsReserved(pr, p) {
+			return fmt.Errorf("%s %d 被保留（SSH、探测、API 或 PROXY 转发在用）", pr, p)
 		}
 	}
-	f.focus()
+	return nil
+}
+
+func validTarget(s string) error {
+	_, err := (services.Service{Target: strings.TrimSpace(s), Port: 1}).TargetAddr()
+	return err
+}
+
+func (m *model) validEntries(s string) error {
+	for _, e := range splitNames(s) {
+		if m.cfg.Node(e) == nil {
+			return fmt.Errorf("没有节点 %q", e)
+		}
+	}
+	return nil
+}
+
+func splitNames(s string) []string {
+	var out []string
+	for _, e := range strings.Split(s, ",") {
+		if e = strings.TrimSpace(e); e != "" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (m *model) buildForm(v *formVals) *huh.Form {
+	km := huh.NewDefaultKeyMap()
+	km.Quit = key.NewBinding(key.WithKeys("esc", "ctrl+c"), key.WithHelp("esc", "取消"))
+	f := huh.NewForm(huh.NewGroup(
+		huh.NewInput().Title("名称").Placeholder("如 mc、web").CharLimit(24).
+			Value(&v.Name).Validate(validName),
+		huh.NewSelect[string]().Title("所在节点").Description("服务实际跑在哪台服务器上").
+			Options(huh.NewOptions(m.owners()...)...).Inline(true).Value(&v.Owner),
+		huh.NewSelect[string]().Title("协议").
+			Options(huh.NewOptions("tcp", "udp", "tcp+udp")...).Inline(true).Value(&v.Proto),
+		huh.NewInput().Title("公网端口").Description("所有入口节点都用这个端口").Placeholder("1–65535").CharLimit(5).
+			Value(&v.Port).Validate(func(s string) error { return m.validPort(v, s) }),
+		huh.NewInput().Title("目标").Description("留空：所在节点本机同端口；内网服务器填 192.168.1.x:端口").
+			Placeholder("192.168.1.4:25565").Value(&v.Target).Validate(validTarget),
+		huh.NewInput().Title("入口").Description("留空：所有节点都当入口；或 n2,n4").
+			Placeholder("全部").Value(&v.Entries).Validate(m.validEntries),
+		huh.NewConfirm().Title("PROXY 协议").
+			Description("只限 tcp：入口加 PROXY v2 头，后端拿到玩家真实 IP（后端要打开 proxy-protocol）").
+			Affirmative("开").Negative("关").Value(&v.PP).
+			Validate(func(b bool) error {
+				if b && v.Proto != "tcp" {
+					return errors.New("PROXY 协议只支持 tcp")
+				}
+				return nil
+			}),
+	)).WithTheme(huh.ThemeCharm()).WithKeyMap(km).WithShowHelp(false)
+	if m.w > 0 {
+		f = f.WithWidth(min(m.w-6, 96))
+	}
 	return f
 }
 
-func (f *svcForm) focus() {
-	for i := range f.inputs {
-		if i == f.field {
-			f.inputs[i].Focus()
-		} else {
-			f.inputs[i].Blur()
-		}
-	}
-}
-
-func (f *svcForm) service(old *services.Service) (services.Service, error) {
-	port, err := strconv.Atoi(strings.TrimSpace(f.inputs[3].Value()))
+func (v *formVals) service(old *services.Service) (services.Service, error) {
+	port, err := strconv.Atoi(strings.TrimSpace(v.Port))
 	if err != nil {
 		return services.Service{}, fmt.Errorf("端口要填数字")
 	}
 	s := services.Service{
-		Name:   strings.TrimSpace(f.inputs[0].Value()),
-		Owner:  f.owners[f.owner],
-		Proto:  f.protos[f.proto],
-		Port:   port,
-		Target: strings.TrimSpace(f.inputs[4].Value()),
-
-		ProxyProtocol: f.pp == 1,
-	}
-	for _, e := range strings.Split(f.inputs[5].Value(), ",") {
-		if e = strings.TrimSpace(e); e != "" {
-			s.Entries = append(s.Entries, e)
-		}
+		Name:          strings.TrimSpace(v.Name),
+		Owner:         v.Owner,
+		Proto:         v.Proto,
+		Port:          port,
+		Target:        strings.TrimSpace(v.Target),
+		Entries:       splitNames(v.Entries),
+		ProxyProtocol: v.PP,
 	}
 	if old != nil {
 		s.Disabled = old.Disabled
@@ -330,88 +432,110 @@ func (f *svcForm) service(old *services.Service) (services.Service, error) {
 	return s, nil
 }
 
-func (m *model) updateForm(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateForm(msg tea.Msg) (tea.Model, tea.Cmd) {
 	f := m.form
-	switch k.String() {
-	case "esc":
+	if f.saving {
+		return m, nil // 等保存结果
+	}
+	fm, cmd := f.f.Update(msg)
+	if ff, ok := fm.(*huh.Form); ok {
+		f.f = ff
+	}
+	switch f.f.State {
+	case huh.StateAborted:
 		m.form = nil
-		m.status = "已取消"
+		m.setStatus(stInfo, "已取消")
 		return m, nil
-	case "tab", "down":
-		f.field = (f.field + 1) % len(formLabels)
-		f.focus()
-		return m, nil
-	case "shift+tab", "up":
-		f.field = (f.field + len(formLabels) - 1) % len(formLabels)
-		f.focus()
-		return m, nil
-	case "left", "right":
-		d := 1
-		if k.String() == "left" {
-			d = -1
-		}
-		switch f.field {
-		case 1:
-			f.owner = (f.owner + d + len(f.owners)) % len(f.owners)
-			return m, nil
-		case 2:
-			f.proto = (f.proto + d + len(f.protos)) % len(f.protos)
-			return m, nil
-		case 6:
-			f.pp = 1 - f.pp
-			return m, nil
-		}
-	case "enter", "ctrl+s":
-		var old *services.Service
-		if f.idx >= 0 && f.idx < len(m.doc.Services) {
-			o := m.doc.Services[f.idx]
-			old = &o
-		}
-		s, err := f.service(old)
-		if err != nil {
-			f.err = err.Error()
-			return m, nil
-		}
-		d := m.cloneDoc()
-		what := "已添加 " + s.Name
-		if old != nil {
-			d.Services[f.idx] = s
-			what = "已修改 " + s.Name
-		} else {
-			d.Services = append(d.Services, s)
-		}
-		if err := services.Validate(d, m.cfg); err != nil {
-			f.err = err.Error()
-			return m, nil
-		}
-		f.err = ""
-		if old == nil {
-			m.sel = len(d.Services) - 1 // 保存成功后选中新加的这一行
-		}
-		return m, m.put(d, what)
+	case huh.StateCompleted:
+		return m, m.submitForm()
 	}
-	if isSelector(f.field) {
-		return m, nil
-	}
-	var cmd tea.Cmd
-	f.inputs[f.field], cmd = f.inputs[f.field].Update(k)
 	return m, cmd
+}
+
+// submitForm 整表校验（重名、端口冲突等单项校验查不出来的），通过就保存；不通过就带着已填的内容重新打开表单。
+func (m *model) submitForm() tea.Cmd {
+	f := m.form
+	var old *services.Service
+	if f.idx >= 0 && f.idx < len(m.doc.Services) {
+		o := m.doc.Services[f.idx]
+		old = &o
+	}
+	s, err := f.v.service(old)
+	if err != nil {
+		return m.reopenForm(err.Error())
+	}
+	d := m.cloneDoc()
+	what := "已添加 " + s.Name
+	if old != nil {
+		d.Services[f.idx] = s
+		what = "已修改 " + s.Name
+	} else {
+		d.Services = append(d.Services, s)
+	}
+	if err := services.Validate(d, m.cfg); err != nil {
+		return m.reopenForm(err.Error())
+	}
+	f.err, f.saving = "", true
+	if old == nil {
+		m.sel = len(d.Services) - 1 // 保存成功后选中新加的这一行
+	}
+	return m.put(d, what)
 }
 
 // ---------- 画面 ----------
 
-func (m *model) View() string {
-	var b strings.Builder
-	tabs := []string{"1 延迟矩阵", "2 转发服务", "3 日志"}
-	for i, t := range tabs {
+func (m *model) width() int {
+	if m.w > 0 {
+		return m.w
+	}
+	return 100
+}
+
+func (m *model) panel(title, body string) string {
+	st := stPanel.Width(m.width() - 2)
+	if title != "" {
+		body = stTitle.Render(title) + "\n" + body
+	}
+	return st.Render(strings.TrimRight(body, "\n"))
+}
+
+func helpLine(pairs ...string) string {
+	var parts []string
+	for i := 0; i+1 < len(pairs); i += 2 {
+		parts = append(parts, stKey.Render(pairs[i])+" "+stDim.Render(pairs[i+1]))
+	}
+	return strings.Join(parts, stRule.Render(" • "))
+}
+
+func (m *model) header() string {
+	left := stBrand.Render("ovlfwd") + "  "
+	for i, t := range []string{"延迟矩阵", "转发服务", "日志"} {
+		l := fmt.Sprintf("%d %s", i+1, t)
 		if i == m.tab {
-			b.WriteString(stTabOn.Render(t))
+			left += stTabOn.Render(l)
 		} else {
-			b.WriteString(stTabOff.Render(t))
+			left += stTabOff.Render(l)
+		}
+		left += " "
+	}
+	up, all := 0, len(m.nodeNames())
+	for _, n := range m.nodeNames() {
+		if m.states[n] != nil && m.errs[n] == "" {
+			up++
 		}
 	}
-	b.WriteString(stDim.Render(fmt.Sprintf("   ovlfwd · 本机 %s · 服务表版本 %d · %s", m.cfg.Self, m.doc.Revision, time.Now().Format("15:04:05"))))
-	b.WriteString("\n\n")
+	nodes := stGood.Render(fmt.Sprintf("● %d/%d 节点在线", up, all))
+	if up < all {
+		nodes = stWarn.Render(fmt.Sprintf("● %d/%d 节点在线", up, all))
+	}
+	right := nodes + stDim.Render(fmt.Sprintf(" · 本机 %s · 服务表版本 %d · %s", m.cfg.Self, m.doc.Revision, time.Now().Format("15:04:05")))
+	gap := max(2, m.width()-lipgloss.Width(left)-lipgloss.Width(right))
+	return left + strings.Repeat(" ", gap) + right
+}
+
+func (m *model) View() string {
+	var b strings.Builder
+	b.WriteString(m.header() + "\n\n")
 	switch {
 	case m.form != nil:
 		b.WriteString(m.viewForm())
@@ -423,17 +547,30 @@ func (m *model) View() string {
 		b.WriteString(m.viewLogs())
 	}
 	b.WriteString("\n")
-	if m.status != "" {
+	if m.confirm && m.sel < len(m.doc.Services) {
+		s := m.doc.Services[m.sel]
+		b.WriteString(stDanger.Render(stErr.Render(fmt.Sprintf("删除 %s？", s.Name))+
+			stDim.Render(fmt.Sprintf("  %s %s %d 会从所有节点撤下", s.Owner, s.Proto, s.Port))) + "\n")
+	}
+	switch {
+	case m.status == "":
+	case m.skind == stOK:
+		b.WriteString(stGood.Render("✓ "+m.status) + "\n")
+	case m.skind == stFail:
+		b.WriteString(stErr.Render("✗ "+m.status) + "\n")
+	default:
 		b.WriteString(stWarn.Render(m.status) + "\n")
 	}
-	help := "tab/1-3 切换页面 · a 新增服务 · q 退出"
-	if m.tab == 1 && m.form == nil {
-		help = "↑↓ 选择 · a 新增 · e/回车 编辑 · d 删除 · 空格 启用/停用 · tab 切换页面 · q 退出"
+	switch {
+	case m.form != nil:
+		b.WriteString(helpLine("tab/回车", "下一项", "shift+tab", "上一项", "←→", "选择", "esc", "取消"))
+	case m.confirm:
+		b.WriteString(helpLine("y", "确认删除", "其他键", "取消"))
+	case m.tab == 1:
+		b.WriteString(helpLine("↑↓", "选择", "a", "新增", "e", "编辑", "d", "删除", "空格", "启用/停用", "tab", "切换页面", "q", "退出"))
+	default:
+		b.WriteString(helpLine("tab/1-3", "切换页面", "a", "新增服务", "q", "退出"))
 	}
-	if m.form != nil {
-		help = "tab/↑↓ 换栏 · ←→ 选择节点、协议、PROXY 协议 · 回车 保存 · esc 取消"
-	}
-	b.WriteString(stHelp.Render(help))
 	return b.String()
 }
 
@@ -491,23 +628,27 @@ func (m *model) nodeNames() []string {
 	return ns
 }
 
+func (m *model) nodeStyle(n string) lipgloss.Style {
+	i := max(0, slices.Index(m.nodeNames(), n))
+	return lipgloss.NewStyle().Bold(true).Foreground(nodeColors[i%len(nodeColors)])
+}
+
 func (m *model) viewMatrix() string {
 	var b strings.Builder
 	ns := m.nodeNames()
 	const cw = 11
-	b.WriteString(stTitle.Render("直连往返延迟（ms，行 → 列，最近 10 次中位数，括号内为丢包）") + "\n")
-	b.WriteString(pad("", 8))
+	b.WriteString(pad("", 6))
 	for _, to := range ns {
-		b.WriteString(lpad(to, cw))
+		b.WriteString(lpad(stHead.Render(to), cw))
 	}
 	b.WriteString("\n")
 	for _, from := range ns {
-		b.WriteString(pad(from, 8))
+		b.WriteString(pad(stBold.Render(from), 6))
 		for _, to := range ns {
 			var c string
 			switch {
 			case from == to:
-				c = stDim.Render("—")
+				c = stRule.Render("·")
 			case m.states[from] == nil:
 				c = stDim.Render("?")
 			default:
@@ -517,52 +658,57 @@ func (m *model) viewMatrix() string {
 				} else {
 					c = cell(r.Paths[0])
 					if r.Current != "" {
-						c += stWarn.Render("*")
+						c += stKey.Render("*")
 					}
 				}
 			}
 			b.WriteString(lpad(c, cw))
 		}
 		if e, ok := m.errs[from]; ok {
-			b.WriteString("  " + stErr.Render("连不上："+shorten(e, 40)))
+			b.WriteString("  " + stErr.Render("✗ 连不上："+shorten(e, 40)))
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString(stDim.Render("  * 表示这一对当前走中转") + "\n\n")
+	b.WriteString("\n" + stGood.Render("●") + stDim.Render(" <150  ") + stWarn.Render("●") + stDim.Render(" 150–250 或有丢包  ") +
+		stBad.Render("●") + stDim.Render(" ≥250 或丢包 ≥10%  ") + stKey.Render("*") + stDim.Render(" 走中转  ") +
+		stBad.Render("断") + stDim.Render(" 不通"))
+	out := m.panel("直连往返延迟 · ms · 行 → 列 · 最近 10 次中位数", b.String()) + "\n"
 
-	b.WriteString(stTitle.Render("当前选路（只列走中转或准备切换的）") + "\n")
+	var r strings.Builder
 	any := false
 	for _, from := range ns {
 		st := m.states[from]
 		if st == nil {
 			continue
 		}
-		for _, r := range st.Routes {
-			if r.Current == "" && r.Candidate == nil {
+		for _, rt := range st.Routes {
+			if rt.Current == "" && rt.Candidate == nil {
 				continue
 			}
 			any = true
-			cur := pathOf(r, r.Current)
-			line := fmt.Sprintf("  %s → %s：%s %s ms（直连 %s ms）", from, r.Dest, sched.Label(r.Current), fmtMs(cur.Median), fmtMs(r.Paths[0].Median))
-			if r.SinceS >= 0 {
-				line += fmt.Sprintf("，已 %s", dur(r.SinceS))
+			cur := pathOf(rt, rt.Current)
+			line := pad(m.nodeStyle(from).Render(from), 5) + stDim.Render("→ ") + pad(m.nodeStyle(rt.Dest).Render(rt.Dest), 5) +
+				pad(stKey.Render(sched.Label(rt.Current)), 9) + pad(cell(cur)+stDim.Render(" ms"), 10) +
+				stDim.Render("直连 "+fmtMs(rt.Paths[0].Median)+" ms")
+			if rt.SinceS >= 0 {
+				line += stDim.Render(" · 已 " + dur(rt.SinceS))
 			}
-			if r.Candidate != nil {
-				c := pathOf(r, *r.Candidate)
-				line += stWarn.Render(fmt.Sprintf("；准备换到%s（%s ms）", sched.Label(*r.Candidate), fmtMs(c.Median)))
+			if rt.Candidate != nil {
+				c := pathOf(rt, *rt.Candidate)
+				line += stWarn.Render(fmt.Sprintf(" · 准备换到%s（%s ms）", sched.Label(*rt.Candidate), fmtMs(c.Median)))
 			}
-			b.WriteString(line + "\n")
+			r.WriteString(line + "\n")
 		}
 	}
 	if !any {
-		b.WriteString(stDim.Render("  全部直连") + "\n")
+		r.WriteString(stGood.Render("✓ 全部直连") + "\n")
 	}
 	for _, n := range ns {
 		if st := m.states[n]; st != nil && st.ApplyErr != "" {
-			b.WriteString(stErr.Render(fmt.Sprintf("  %s 规则下发失败：%s", n, shorten(st.ApplyErr, 80))) + "\n")
+			r.WriteString(stErr.Render(fmt.Sprintf("✗ %s 规则下发失败：%s", n, shorten(st.ApplyErr, 80))) + "\n")
 		}
 	}
-	return b.String()
+	return out + m.panel("当前选路 · 只列走中转或准备切换的", r.String())
 }
 
 func pathOf(r sched.RouteState, via string) probe.Stats {
@@ -596,95 +742,101 @@ func shorten(s string, n int) string {
 func (m *model) viewServices() string {
 	var b strings.Builder
 	if m.docErr != "" {
-		b.WriteString(stErr.Render("读取本机服务表失败："+shorten(m.docErr, 80)) + "\n\n")
+		b.WriteString(stErr.Render("✗ 读取本机服务表失败："+shorten(m.docErr, 80)) + "\n\n")
 	}
-	cols := []int{14, 8, 11, 7, 24, 16, 6}
-	hdr := []string{"名称", "所在", "协议", "端口", "目标", "入口", "状态"}
+	cols := []int{2, 14, 7, 15, 7, 22, 14, 8}
+	hdr := []string{"", "名称", "所在", "协议", "端口", "目标", "入口", "状态"}
+	total := 0
 	for i, h := range hdr {
-		b.WriteString(stTitle.Render(pad(h, cols[i])))
+		b.WriteString(pad(stHead.Render(h), cols[i]))
+		total += cols[i]
 	}
-	b.WriteString("\n")
+	b.WriteString("\n" + stRule.Render(strings.Repeat("─", min(total, m.width()-6))) + "\n")
 	if len(m.doc.Services) == 0 {
-		b.WriteString(stDim.Render("  还没有服务。按 a 新增：选一台服务器上的端口，发布到整个网络。") + "\n")
-		return b.String()
+		b.WriteString(stDim.Render("还没有服务。按 ") + stKey.Render("a") + stDim.Render(" 新增：选一台服务器上的端口，发布到整个网络。"))
+		return m.panel("转发服务", b.String())
 	}
 	for i, s := range m.doc.Services {
-		tgt := s.Target
-		if tgt == "" {
-			tgt = "本机"
-		}
-		state := "启用"
-		if s.Disabled {
-			state = "停用"
+		mark, name := "", s.Name
+		if i == m.sel {
+			mark, name = stKey.Render("▌"), stBold.Render(s.Name)
 		}
 		proto := s.Proto
 		if s.ProxyProtocol {
-			proto += "+PROXY"
+			proto += " " + stBadge.Render("PROXY")
 		}
-		row := []string{s.Name, s.Owner, proto, strconv.Itoa(s.Port), tgt, config.JoinNames(s.Entries), state}
-		var line strings.Builder
+		tgt := s.Target
+		if tgt == "" {
+			tgt = stDim.Render("本机")
+		}
+		ent := config.JoinNames(s.Entries)
+		if len(s.Entries) == 0 {
+			ent = stDim.Render(ent)
+		}
+		state := stGood.Render("● 启用")
+		if s.Disabled {
+			state = stDim.Render("○ 停用")
+			name = stDim.Render(s.Name)
+		}
+		row := []string{mark, name, m.nodeStyle(s.Owner).Render(s.Owner), proto, strconv.Itoa(s.Port), tgt, ent, state}
 		for j, c := range row {
-			line.WriteString(pad(shorten(c, cols[j]-1), cols[j]))
+			b.WriteString(pad(c, cols[j]))
 		}
-		l := line.String()
-		switch {
-		case i == m.sel:
-			l = stSel.Render(l)
-		case s.Disabled:
-			l = stDim.Render(l)
-		}
-		b.WriteString(l + "\n")
+		b.WriteString("\n")
 	}
-	if m.sel < len(m.doc.Services) {
-		s := m.doc.Services[m.sel]
-		b.WriteString("\n" + stTitle.Render(fmt.Sprintf("%s：各入口怎么到 %s", s.Name, s.Owner)) + "\n")
-		if s.ProxyProtocol {
-			var conns []string
-			for _, n := range m.nodeNames() {
-				if st := m.states[n]; st != nil && st.Proxy[s.Name] > 0 {
-					conns = append(conns, fmt.Sprintf("%s %d", n, st.Proxy[s.Name]))
-				}
-			}
-			cs := "无"
-			if len(conns) > 0 {
-				cs = strings.Join(conns, " · ")
-			}
-			b.WriteString(stDim.Render("  PROXY 协议：入口在用户态转发并加 PROXY v2 头，后端要打开 proxy-protocol。当前连接：") + cs + "\n")
-		}
+	out := m.panel("转发服务", b.String())
+	if m.sel >= len(m.doc.Services) {
+		return out
+	}
+
+	s := m.doc.Services[m.sel]
+	var d strings.Builder
+	if s.ProxyProtocol {
+		var conns []string
 		for _, n := range m.nodeNames() {
-			var line string
-			switch {
-			case n == s.Owner:
-				line = stDim.Render("所在节点")
-			case !s.IsEntry(n):
-				line = stDim.Render("不是入口（仍可给别人中转）")
-			case m.states[n] == nil:
-				line = stDim.Render("状态未知")
-			default:
-				r := m.route(n, s.Owner)
-				if r == nil {
-					line = stDim.Render("没有路由")
-					break
-				}
-				cur := pathOf(*r, r.Current)
-				line = fmt.Sprintf("%s  %s ms", sched.Label(r.Current), cell(cur))
-				if r.Current != "" {
-					line += stDim.Render(fmt.Sprintf("（直连 %s ms）", fmtMs(r.Paths[0].Median)))
-				}
-				var alts []string
-				for _, p := range r.Paths {
-					if p.Via != r.Current {
-						alts = append(alts, fmt.Sprintf("%s %s", p.Label, cell(p)))
-					}
-				}
-				if len(alts) > 0 {
-					line += stDim.Render("   其他：") + strings.Join(alts, stDim.Render(" · "))
+			if st := m.states[n]; st != nil && st.Proxy[s.Name] > 0 {
+				conns = append(conns, fmt.Sprintf("%s %d", n, st.Proxy[s.Name]))
+			}
+		}
+		cs := stDim.Render("无")
+		if len(conns) > 0 {
+			cs = stBold.Render(strings.Join(conns, " · "))
+		}
+		d.WriteString(stBadge.Render("PROXY") + stDim.Render(" 入口在用户态转发并加 PROXY v2 头，后端要打开 proxy-protocol · 当前连接 ") + cs + "\n\n")
+	}
+	for _, n := range m.nodeNames() {
+		var line string
+		switch {
+		case n == s.Owner:
+			line = stDim.Render("所在节点")
+		case !s.IsEntry(n):
+			line = stDim.Render("不是入口（仍可给别人中转）")
+		case m.states[n] == nil:
+			line = stDim.Render("状态未知")
+		default:
+			r := m.route(n, s.Owner)
+			if r == nil {
+				line = stDim.Render("没有路由")
+				break
+			}
+			cur := pathOf(*r, r.Current)
+			line = pad(stKey.Render(sched.Label(r.Current)), 9) + cell(cur) + stDim.Render(" ms")
+			if r.Current != "" {
+				line += stDim.Render(fmt.Sprintf("（直连 %s ms）", fmtMs(r.Paths[0].Median)))
+			}
+			var alts []string
+			for _, p := range r.Paths {
+				if p.Via != r.Current {
+					alts = append(alts, stDim.Render(p.Label+" ")+cell(p))
 				}
 			}
-			b.WriteString("  " + pad(n, 6) + line + "\n")
+			if len(alts) > 0 {
+				line += stDim.Render("   其他 ") + strings.Join(alts, stRule.Render(" · "))
+			}
 		}
+		d.WriteString(pad(m.nodeStyle(n).Render(n), 6) + line + "\n")
 	}
-	return b.String()
+	return out + "\n" + m.panel(fmt.Sprintf("%s · 各入口怎么到 %s", s.Name, s.Owner), d.String())
 }
 
 func (m *model) viewLogs() string {
@@ -693,66 +845,41 @@ func (m *model) viewLogs() string {
 		if st := m.states[n]; st != nil {
 			for _, e := range st.Events {
 				if len(e) > 9 {
-					lines = append(lines, e[:9]+pad(n, 5)+e[9:])
+					lines = append(lines, e[:9]+"\x00"+n+"\x00"+e[9:])
 				}
 			}
 		}
 	}
 	slices.Sort(lines)
-	keep := max(5, m.h-6)
+	keep := max(5, m.h-8)
 	if len(lines) > keep {
 		lines = lines[len(lines)-keep:]
 	}
 	if len(lines) == 0 {
-		return stDim.Render("还没有日志")
+		return m.panel("日志 · 所有节点", stDim.Render("还没有日志"))
 	}
-	return strings.Join(lines, "\n")
+	for i, l := range lines {
+		p := strings.SplitN(l, "\x00", 3)
+		lines[i] = stDim.Render(p[0]) + pad(m.nodeStyle(p[1]).Render(p[1]), 5) + p[2]
+	}
+	return m.panel("日志 · 所有节点", strings.Join(lines, "\n"))
 }
 
 func (m *model) viewForm() string {
 	f := m.form
-	var b strings.Builder
 	title := "新增服务"
 	if f.idx >= 0 {
 		title = "编辑服务"
 	}
-	b.WriteString(stTitle.Render(title) + stDim.Render("：把一台服务器上的端口发布到整个网络，所有入口节点的公网同一端口都会转发过去") + "\n\n")
-	for i, l := range formLabels {
-		mark := "  "
-		if i == f.field {
-			mark = stWarn.Render("▸ ")
-		}
-		var v string
-		switch i {
-		case 1:
-			v = selector(f.owners, f.owner, i == f.field)
-		case 2:
-			v = selector(f.protos, f.proto, i == f.field)
-		case 6:
-			v = selector(ppOpts, f.pp, i == f.field)
-		default:
-			v = f.inputs[i].View()
-		}
-		b.WriteString(mark + pad(l, 10) + v + "\n")
+	var b strings.Builder
+	b.WriteString(stDim.Render("把一台服务器上的端口发布到整个网络，所有入口节点的公网同一端口都会转发过去") + "\n\n")
+	if f.saving {
+		b.WriteString(stWarn.Render("保存中…"))
+	} else {
+		b.WriteString(f.f.View())
 	}
 	if f.err != "" {
-		b.WriteString("\n" + stErr.Render(f.err) + "\n")
+		b.WriteString("\n" + stErr.Render("✗ "+f.err))
 	}
-	return b.String()
-}
-
-func selector(opts []string, cur int, focused bool) string {
-	var parts []string
-	for i, o := range opts {
-		if i == cur {
-			if focused {
-				parts = append(parts, stSel.Render(" "+o+" "))
-			} else {
-				parts = append(parts, stTitle.Render("["+o+"]"))
-			}
-		} else {
-			parts = append(parts, stDim.Render(" "+o+" "))
-		}
-	}
-	return strings.Join(parts, " ")
+	return m.panel(title, b.String())
 }

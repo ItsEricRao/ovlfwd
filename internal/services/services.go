@@ -31,7 +31,7 @@ type Doc struct {
 	Services []Service `json:"services"`
 }
 
-var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,23}$`)
+var NameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,23}$`)
 
 func (s Service) Protos() []string {
 	switch s.Proto {
@@ -68,7 +68,7 @@ func Validate(d Doc, c *config.Config) error {
 	names := map[string]bool{}
 	ports := map[string]string{}
 	for _, s := range d.Services {
-		if !nameRe.MatchString(s.Name) {
+		if !NameRe.MatchString(s.Name) {
 			return fmt.Errorf("名称 %q：只能用小写字母、数字和 -，最长 24 个字符", s.Name)
 		}
 		if names[s.Name] {
