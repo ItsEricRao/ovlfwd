@@ -188,7 +188,7 @@ func (p *Path) Stats(s config.Sched) Stats {
 		}
 	}
 	switch {
-	case down:
+	case down, len(smp) >= s.Window && len(ok) < 3: // 连续丢包，或者窗口满了还成功不到 3 次
 		st.State = "down"
 	case len(ok) < 3:
 		st.State = "warming"

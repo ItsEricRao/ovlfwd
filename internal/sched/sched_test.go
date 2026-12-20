@@ -96,4 +96,13 @@ func TestRouteSwitching(t *testing.T) {
 	if r2.Current != "" {
 		t.Fatalf("丢包 30%% 的路径应被换掉，得到 %q", r2.Current)
 	}
+	// 丢 80% 但最后 3 次不全丢：窗口满了成功不到 3 次，也要算不通、立刻切走
+	r3 := &Route{Dest: "n1", Paths: []*probe.Path{{Dest: "n1"}, {Dest: "n1", Via: "n2"}}, Current: "n2"}
+	for _, v := range []float64{nan, nan, nan, nan, 100, nan, nan, nan, 100, nan} {
+		r3.Paths[0].Add(140, s.Window)
+		r3.Paths[1].Add(v, s.Window)
+	}
+	if m, _ := r3.Tick(now.Add(time.Hour), s); r3.Current != "" || !strings.Contains(m, "不通") {
+		t.Fatalf("丢 80%% 的路径应算不通并立刻切走，得到 %q %q", r3.Current, m)
+	}
 }
