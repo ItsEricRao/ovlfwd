@@ -96,21 +96,13 @@ func TestTUIForm(t *testing.T) {
 	m := &model{cfg: cfg, states: map[string]*api.State{}, errs: map[string]string{},
 		local: &api.Client{Node: "n1", Base: srv.URL, Token: "t", HTTP: srv.Client()}}
 
-	// 新增：按 a 打开 huh 表单，在第一栏（名称）打字会写进表单的值
+	// 新增：名称 mc，所在节点默认本机 n1，按一次 → 换到 n2，协议 tcp，端口 25565，目标 192.168.1.20:25565，回车保存
 	keys(m, runes("a"))
 	if m.form == nil {
 		t.Fatal("按 a 应打开表单")
 	}
-	keys(m, runes("mc"))
-	if m.form.v.Name != "mc" {
-		t.Fatalf("在名称栏打字应写进表单，得到 %q", m.form.v.Name)
-	}
-	if m.form.v.Owner != "n1" || m.form.v.Proto != "tcp" {
-		t.Fatalf("新增时所在节点默认本机、协议默认 tcp，得到 %+v", *m.form.v)
-	}
-	// 其余栏直接填值再提交（huh 的换栏交互由 huh 自己负责）
-	m.form.v.Owner, m.form.v.Port, m.form.v.Target = "n2", "25565", "192.168.1.20:25565"
-	exec1(t, m, m.submitForm())
+	cmd := keys(m, runes("mc"), kTab, kRight, kTab, kTab, runes("25565"), kTab, runes("192.168.1.20:25565"), kEnter)
+	exec1(t, m, cmd)
 	if m.form != nil || len(fa.doc.Services) != 1 {
 		t.Fatalf("保存后表单应关闭、agent 收到 1 个服务；表单 %v，agent %+v", m.form, fa.doc)
 	}
@@ -119,14 +111,13 @@ func TestTUIForm(t *testing.T) {
 		t.Fatalf("服务内容不对：%+v", got)
 	}
 
-	// 编辑：表单带出原来的值；打开 PROXY 协议后保存
+	// 编辑：带出原值；↑ 一次跳到最后一栏（PROXY 协议），→ 打开，回车保存
 	m.tab, m.sel = 1, 0
 	keys(m, runes("e"))
-	if m.form == nil || m.form.idx != 0 || m.form.v.Name != "mc" || m.form.v.Port != "25565" || m.form.v.Owner != "n2" {
+	if m.form == nil || m.form.idx != 0 || m.form.vals().Name != "mc" || m.form.vals().Port != "25565" || m.form.vals().Owner != "n2" {
 		t.Fatalf("编辑应带出原值：%+v", m.form)
 	}
-	m.form.v.PP = true
-	exec1(t, m, m.submitForm())
+	exec1(t, m, keys(m, tea.KeyMsg{Type: tea.KeyUp}, kRight, kEnter))
 	if !fa.doc.Services[0].ProxyProtocol {
 		t.Fatalf("PROXY 协议应已打开：%+v", fa.doc.Services[0])
 	}
@@ -134,35 +125,34 @@ func TestTUIForm(t *testing.T) {
 		t.Fatalf("服务表里应看到 PROXY 徽章：\n%s", v)
 	}
 
-	// 非法输入：逐项校验先拦；整表校验不过时表单带着原值重新打开、显示原因、不提交
+	// 非法端口：表单不关闭，光标跳到端口栏并显示原因，不提交
 	keys(m, runes("a"))
-	if m.validPort(m.form.v, "22") == nil || m.validPort(m.form.v, "7781") == nil || m.validPort(m.form.v, "abc") == nil {
-		t.Fatal("端口 22、7781、abc 都应被逐项校验拒绝")
+	cmd = keys(m, runes("ssh"), kEnter)
+	if cmd != nil || m.form == nil || m.form.field != fPort || !strings.Contains(m.form.err, "端口") {
+		t.Fatalf("没填端口应在本地被拒并跳到端口栏，field=%d err=%q", m.form.field, m.form.err)
 	}
-	if validName("MC") == nil || validTarget("10.10.10") == nil || m.validEntries("n2,nope") == nil {
-		t.Fatal("非法名称、目标、入口应被逐项校验拒绝")
+	cmd = keys(m, runes("22"), kEnter)
+	if cmd != nil || m.form.field != fPort || !strings.Contains(m.form.err, "保留") {
+		t.Fatalf("端口 22 应被拒，err=%q", m.form.err)
 	}
-	*m.form.v = formVals{Name: "ssh", Owner: "n1", Proto: "tcp", Port: "22"}
-	m.submitForm()
-	if m.form == nil || m.form.saving || !strings.Contains(m.form.err, "保留") || m.form.v.Name != "ssh" || len(fa.doc.Services) != 1 {
-		t.Fatalf("端口 22 应在本地被拒并保留已填内容，form=%+v", m.form)
+	// 重名：逐项检查都过了，整表校验拒绝
+	m.form.inputs[fName].SetValue("mc")
+	m.form.inputs[fPort].SetValue("8080")
+	if cmd = keys(m, kEnter); cmd != nil || !strings.Contains(m.form.err, "重复") {
+		t.Fatalf("重名应被拒，err=%q", m.form.err)
 	}
-	*m.form.v = formVals{Name: "mc", Owner: "n1", Proto: "tcp", Port: "8080"}
-	m.submitForm()
-	if m.form == nil || !strings.Contains(m.form.err, "重复") {
-		t.Fatalf("重名应被整表校验拒绝，form=%+v", m.form)
+	// udp + PROXY
+	m.form.inputs[fName].SetValue("be")
+	m.form.proto, m.form.pp = 1, 1
+	if cmd = keys(m, kEnter); cmd != nil || m.form.field != fPP || !strings.Contains(m.form.err, "tcp") {
+		t.Fatalf("udp + PROXY 应被拒并跳到 PROXY 栏，field=%d err=%q", m.form.field, m.form.err)
 	}
-	*m.form.v = formVals{Name: "be", Owner: "n1", Proto: "udp", Port: "19132", PP: true}
-	m.submitForm()
-	if m.form == nil || !strings.Contains(m.form.err, "tcp") {
-		t.Fatalf("udp + PROXY 应被拒，form=%+v", m.form)
-	}
-	if v := m.View(); !strings.Contains(v, "新增服务") || !strings.Contains(v, "名称") {
+	if v := m.View(); !strings.Contains(v, "新增服务") || !strings.Contains(v, "公网端口") {
 		t.Fatalf("表单画面异常：\n%s", v)
 	}
 	keys(m, tea.KeyMsg{Type: tea.KeyEsc})
-	if m.form != nil {
-		t.Fatal("esc 应取消表单")
+	if m.form != nil || len(fa.doc.Services) != 1 {
+		t.Fatal("esc 应取消表单且不提交")
 	}
 
 	// 空格停用、d+y 删除
