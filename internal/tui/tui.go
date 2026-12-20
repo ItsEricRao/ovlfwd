@@ -390,15 +390,15 @@ func (m *model) buildForm(v *formVals) *huh.Form {
 			Options(huh.NewOptions(m.owners()...)...).Inline(true).Value(&v.Owner),
 		huh.NewSelect[string]().Title("协议").
 			Options(huh.NewOptions("tcp", "udp", "tcp+udp")...).Inline(true).Value(&v.Proto),
-		huh.NewInput().Title("公网端口").Description("所有入口节点都用这个端口").Placeholder("1–65535").CharLimit(5).
+		huh.NewInput().Title("公网端口").Description("所有入口节点都用这个端口，1–65535").Placeholder("25565").
 			Value(&v.Port).Validate(func(s string) error { return m.validPort(v, s) }),
 		huh.NewInput().Title("目标").Description("留空：所在节点本机同端口；内网服务器填 192.168.1.x:端口").
 			Placeholder("192.168.1.4:25565").Value(&v.Target).Validate(validTarget),
 		huh.NewInput().Title("入口").Description("留空：所有节点都当入口；或 n2,n4").
 			Placeholder("全部").Value(&v.Entries).Validate(m.validEntries),
-		huh.NewConfirm().Title("PROXY 协议").
+		huh.NewConfirm().Title("PROXY 协议 · ").
 			Description("只限 tcp：入口加 PROXY v2 头，后端拿到玩家真实 IP（后端要打开 proxy-protocol）").
-			Affirmative("开").Negative("关").Value(&v.PP).
+			Affirmative("开").Negative("关").Inline(true).Value(&v.PP).
 			Validate(func(b bool) error {
 				if b && v.Proto != "tcp" {
 					return errors.New("PROXY 协议只支持 tcp")
