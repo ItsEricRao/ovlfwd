@@ -1,0 +1,141 @@
+package tui
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/ItsEricRao/ovlfwd/internal/api"
+	"github.com/ItsEricRao/ovlfwd/internal/config"
+	"github.com/ItsEricRao/ovlfwd/internal/services"
+)
+
+func testCfg(self string) *config.Config {
+	c := &config.Config{Self: self, WAN: "eth0", Token: "t", Nodes: []config.Node{
+		{Name: "n1", ID: 1, Public: "203.0.113.1", Overlay: "10.99.0.1", Relay: true},
+		{Name: "n2", ID: 2, Public: "203.0.113.2", Overlay: "10.99.0.2", Relay: true},
+		{Name: "n3", ID: 3, Public: "203.0.113.3", Overlay: "10.99.0.3", Relay: false},
+		{Name: "n4", ID: 4, Public: "203.0.113.4", Overlay: "10.99.0.4", Relay: true},
+		{Name: "n6", ID: 6, Public: "-", Overlay: "10.99.0.6"},
+	}, Reserved: []config.PortRange{{Proto: "udp", From: 40000, To: 40099}, {Proto: "tcp", From: 22, To: 22}}}
+	c.Defaults()
+	return c
+}
+
+// 假 agent：只实现服务表的读写和版本检查
+type fakeAgent struct {
+	mu  sync.Mutex
+	doc services.Doc
+	cfg *config.Config
+}
+
+func (f *fakeAgent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer t" {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	switch r.Method {
+	case "GET":
+		api.WriteJSON(w, 200, f.doc)
+	case "PUT":
+		var d services.Doc
+		json.NewDecoder(r.Body).Decode(&d)
+		if err := services.Validate(d, f.cfg); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if d.Revision <= f.doc.Revision {
+			api.WriteJSON(w, 409, f.doc)
+			return
+		}
+		f.doc = d
+		api.WriteJSON(w, 200, d)
+	}
+}
+
+func keys(m *model, ks ...tea.KeyMsg) tea.Cmd {
+	var last tea.Cmd
+	for _, k := range ks {
+		_, last = m.Update(k)
+	}
+	return last
+}
+
+func runes(s string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)} }
+
+var (
+	kTab   = tea.KeyMsg{Type: tea.KeyTab}
+	kRight = tea.KeyMsg{Type: tea.KeyRight}
+	kEnter = tea.KeyMsg{Type: tea.KeyEnter}
+)
+
+// 执行命令并把结果送回 Update（模拟 bubbletea 的运行循环）
+func exec1(t *testing.T, m *model, cmd tea.Cmd) {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("期望得到一个保存命令")
+	}
+	m.Update(cmd())
+}
+
+func TestTUIForm(t *testing.T) {
+	cfg := testCfg("n1")
+	fa := &fakeAgent{cfg: cfg}
+	srv := httptest.NewServer(fa)
+	defer srv.Close()
+	m := &model{cfg: cfg, states: map[string]*api.State{}, errs: map[string]string{},
+		local: &api.Client{Node: "n1", Base: srv.URL, Token: "t", HTTP: srv.Client()}}
+
+	// 新增：名称 mc，所在节点按一次 → 从 n1 换到 n2，协议 tcp，端口 25565，目标 192.168.1.20:25565
+	keys(m, runes("a"))
+	if m.form == nil {
+		t.Fatal("按 a 应打开表单")
+	}
+	cmd := keys(m, runes("mc"), kTab, kRight, kTab, kTab, runes("25565"), kTab, runes("192.168.1.20:25565"), kEnter)
+	exec1(t, m, cmd)
+	if m.form != nil || len(fa.doc.Services) != 1 {
+		t.Fatalf("保存后表单应关闭、agent 收到 1 个服务；表单 %v，agent %+v", m.form, fa.doc)
+	}
+	got := fa.doc.Services[0]
+	if got.Name != "mc" || got.Owner != "n2" || got.Proto != "tcp" || got.Port != 25565 || got.Target != "192.168.1.20:25565" || len(got.Entries) != 0 {
+		t.Fatalf("服务内容不对：%+v", got)
+	}
+
+	// 非法端口：表单不关闭并显示错误，不提交
+	keys(m, runes("a"))
+	cmd = keys(m, runes("ssh"), kTab, kTab, kTab, runes("22"), kEnter)
+	if cmd != nil || m.form == nil || !strings.Contains(m.form.err, "保留") {
+		t.Fatalf("端口 22 应在本地被拒，err=%q", m.form.err)
+	}
+	keys(m, tea.KeyMsg{Type: tea.KeyEsc})
+
+	// 空格停用、d+y 删除
+	m.tab = 1
+	if m.sel != 0 {
+		t.Fatalf("新增失败后选中行应仍指向已有的服务，得到 %d", m.sel)
+	}
+	exec1(t, m, keys(m, runes(" ")))
+	if !fa.doc.Services[0].Disabled {
+		t.Fatal("空格应停用服务")
+	}
+	keys(m, runes("d"))
+	exec1(t, m, keys(m, runes("y")))
+	if len(fa.doc.Services) != 0 {
+		t.Fatal("d+y 应删除服务")
+	}
+
+	// 画面能渲染、不崩
+	for tab := range 3 {
+		m.tab = tab
+		if v := m.View(); !strings.Contains(v, "延迟矩阵") {
+			t.Fatalf("第 %d 页渲染异常", tab)
+		}
+	}
+}
