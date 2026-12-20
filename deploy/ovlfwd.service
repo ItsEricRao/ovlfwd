@@ -1,0 +1,14 @@
+[Unit]
+Description=ovlfwd: port publishing with latency-based routing
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/ovlfwd agent -c /etc/ovlfwd/config.json
+Restart=always
+RestartSec=3
+StateDirectory=ovlfwd
+MemoryMax=100M
+
+[Install]
+WantedBy=multi-user.target
