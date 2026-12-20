@@ -13,7 +13,7 @@ func TestOriginalDstNetns(t *testing.T) {
 	if os.Getenv("OVL_NETNS_TEST") != "1" {
 		t.Skip("只在 unshare -rn 里跑")
 	}
-	rules := "table ip t { chain out { type nat hook output priority dstnat; policy accept; tcp dport 25565 redirect to :7781; } }"
+	rules := "table ip t {\n\tchain out {\n\t\ttype nat hook output priority dstnat; policy accept;\n\t\ttcp dport 25565 redirect to :7781\n\t}\n}\n"
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(rules)
 	if out, err := cmd.CombinedOutput(); err != nil {

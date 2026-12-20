@@ -1,35 +1,11 @@
 package nft
 
 import (
-	"net/netip"
 	"strings"
 	"testing"
 
-	"github.com/ItsEricRao/ovlfwd/internal/config"
 	"github.com/ItsEricRao/ovlfwd/internal/services"
 )
-
-func testCfg(self string) *config.Config {
-	c := &config.Config{Self: self, WAN: "eth0", Token: "t", Nodes: []config.Node{
-		{Name: "n1", ID: 1, Public: "203.0.113.1", Overlay: "10.99.0.1", Relay: true},
-		{Name: "n2", ID: 2, Public: "203.0.113.2", Overlay: "10.99.0.2", Relay: true},
-		{Name: "n3", ID: 3, Public: "203.0.113.3", Overlay: "10.99.0.3", Relay: false},
-		{Name: "n4", ID: 4, Public: "203.0.113.4", Overlay: "10.99.0.4", Relay: true},
-		{Name: "n6", ID: 6, Public: "-", Overlay: "10.99.0.6"},
-	}, Reserved: []config.PortRange{{Proto: "udp", From: 40000, To: 40099}, {Proto: "tcp", From: 22, To: 22}}}
-	c.Defaults()
-	return c
-}
-
-func addrs(c *config.Config) map[string]netip.Addr {
-	m := map[string]netip.Addr{}
-	for _, n := range c.Nodes {
-		if a, err := netip.ParseAddr(n.Public); err == nil {
-			m[n.Name] = a
-		}
-	}
-	return m
-}
 
 // ---------- 规则 ----------
 
