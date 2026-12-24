@@ -65,7 +65,7 @@ On every node:
    | `self` | this node's name in `nodes` |
    | `wan` | public interface; only traffic arriving on it is handled |
    | `token_file` | shared secret file (at least 16 characters, mode 600), the same on all nodes; or put it inline as `token` |
-   | `nodes` | all nodes: `name`, `id` (1–99, unique), `public` (public IPv4 or hostname; empty or `-` means the node doesn't forward), `relay` (whether it may relay for others) |
+   | `nodes` | all nodes: `name`, `id` (1–99, unique), `public` (public IPv4 or hostname; empty or `-` means the node doesn't forward), `relay` (whether it may relay for others); a node behind a private line also has `upstream` and `tunnel`, see [Leaf entries](#leaf-entries-nodes-behind-a-private-line) |
    | `reserved` | ports that must never be published, e.g. SSH: `{"proto": "tcp", "from": 22, "to": 22}` |
    | `sched` | routing parameters, usually left alone: `interval_ms`, `timeout_ms`, `window`, `flows`, `down_after`, `hold_s`, `min_dwell_s`, `margin_ms`, `margin_rel`, `loss_penalty_ms`, `reassert_s` |
 
@@ -106,6 +106,46 @@ With plain nftables forwarding the backend sees the entry or relay node as the s
   - Velocity: `haproxy-protocol = true` in `velocity.toml`; BungeeCord: `proxy_protocol: true`;
   - nginx: `listen … proxy_protocol;` together with `real_ip_header proxy_protocol`.
 - The service details show how many connections each node is currently forwarding with the PROXY protocol.
+
+## Leaf entries: nodes behind a private line
+
+Some entry nodes have poor direct internet access and reach the outside only through a private line (for example an IPLC) that maps a range of ports to a machine on the far side through NAT. Such a node can join as a *leaf* that hangs off one backbone node, its *upstream*:
+
+- Users connect to the leaf like to any other entry. The leaf DNATs each service port to `tunnel.entry:<tunnel port>`; the far-end machine forwards the whole range unchanged to the upstream, which maps the tunnel port back to the service and routes it like its own entry traffic (possibly through a relay).
+- The far-end machine doesn't run ovlfwd. It only needs a static rule that forwards the range to the upstream and masquerades it (example below).
+- Tunnel ports: the first port of the range carries the leaf's probes (UDP) and API (TCP). Every service that users can enter through the leaf gets one of the remaining ports, stored in the service table as `tunnel_ports`: new services take the lowest free port, edits keep theirs, and the upstream fills in missing ones (e.g. for services that existed before the leaf was added). A range of N ports serves N − 1 services.
+- A leaf doesn't probe other nodes, doesn't relay and can't own services. It syncs the service table with its upstream only, and hands its state to the upstream every 2 seconds; other nodes' TUIs see the leaf through the upstream, since only the leaf can open connections over the line. In the latency matrix the leaf has one cell: the round trip to its upstream over the line.
+- PROXY protocol services work: the leaf writes the header itself and connects over the line.
+
+In `nodes` (the same on every node):
+
+```json
+{ "name": "n4", "id": 4, "public": "198.51.100.20", "relay": false, "upstream": "n1",
+  "tunnel": { "entry": "198.51.100.10", "exit": "203.0.113.20", "from": 20001, "to": 20049 } }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `public` | the leaf's address for users |
+| `upstream` | the backbone node the leaf hangs off; it must have a public address |
+| `tunnel.entry` | where the leaf sends to: the private line's entry address (IPv4 or hostname) |
+| `tunnel.exit` | the source address the upstream sees: the far-end machine's public address (IPv4 or hostname) |
+| `tunnel.from`, `tunnel.to` | the mapped port range |
+
+On the far-end machine (`203.0.113.99` stands for the address the line's traffic arrives from, `203.0.113.1` for the upstream), with `net.ipv4.ip_forward = 1` and a forward chain that accepts this traffic:
+
+```
+table ip leafpipe {
+  chain pre {
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname "eth0" ip saddr 203.0.113.99 meta l4proto { tcp, udp } th dport 20001-20049 dnat to 203.0.113.1
+  }
+  chain post {
+    type nat hook postrouting priority srcnat; policy accept;
+    oifname "eth0" ip daddr 203.0.113.1 ct status dnat masquerade
+  }
+}
+```
 
 ## Ports
 

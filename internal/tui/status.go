@@ -21,7 +21,7 @@ func PrintStatus(ctx context.Context, cfg *config.Config, snapshot bool) error {
 	ch := make(chan res)
 	cnt := 0
 	for _, n := range cfg.Nodes {
-		if api.Host(cfg, n) == "" {
+		if addr, _ := api.Addr(cfg, n); addr == "" {
 			continue
 		}
 		cnt++

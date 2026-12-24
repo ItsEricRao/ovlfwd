@@ -18,7 +18,31 @@ type Node struct {
 	Public  string `json:"public"`            // 公网 IPv4 或域名；空表示不参与转发
 	Overlay string `json:"overlay,omitempty"` // 内网地址（可选）；不填时 API 走公网地址
 	Relay   bool   `json:"relay"`             // 能否给别的节点当中转
+	// 专线入口（例如 IPLC 专线的一端）：只经 Upstream 节点进出网络，到它的路是 Tunnel 描述的端口映射。
+	// 不探测别的节点、不给别人中转、不能当所在节点；Upstream 把它转来的流量当作自己的入口流量再选路。
+	Upstream string  `json:"upstream,omitempty"`
+	Tunnel   *Tunnel `json:"tunnel,omitempty"`
 }
+
+// Tunnel 是专线入口到上游的路。专线只映射一段端口（NAT），专线对端的机器把这段端口原样转给上游，
+// 上游看到的来源是对端机器的地址（Exit）。端口范围的第一个留给探测（UDP）和 API（TCP），
+// 其余每个服务一个（Service.TunnelPorts，自动分配）。
+type Tunnel struct {
+	Entry string `json:"entry"` // 本节点发往的地址：专线入口（IPv4 或域名）
+	Exit  string `json:"exit"`  // 上游看到的来源：专线对端机器的公网地址（IPv4 或域名）
+	From  int    `json:"from"`
+	To    int    `json:"to"`
+}
+
+// IsLeaf：是不是专线入口。
+func (n Node) IsLeaf() bool { return n.Upstream != "" }
+
+// Backbone：是不是骨干节点（有公网地址、不是专线入口）。只有骨干节点之间互相探测、转发、同步。
+func (n Node) Backbone() bool { return n.Public != "" && n.Public != "-" && !n.IsLeaf() }
+
+// 专线入口和对端地址在解析结果（节点名 → 地址）里的键，节点名里不会有 #。
+func EntryKey(leaf string) string { return leaf + "#entry" }
+func ExitKey(leaf string) string  { return leaf + "#exit" }
 
 // Sched 是选路参数。
 type Sched struct {
@@ -76,7 +100,7 @@ func Load(path string) (*Config, error) {
 		c.Token = strings.TrimSpace(string(t))
 	}
 	c.Defaults()
-	return c, c.validate()
+	return c, c.Validate()
 }
 
 func (c *Config) Defaults() {
@@ -121,6 +145,11 @@ func (c *Config) Defaults() {
 	setF(&s.MarginRel, 0.05) // 10% 时 n2↔n4 经 n3（149 对直连 161）快 12 ms 却不切
 	setF(&s.LossPenaltyMs, 1000)
 	setI(&s.ReassertS, 60)
+	for i := range c.Nodes {
+		if c.Nodes[i].IsLeaf() {
+			c.Nodes[i].Relay = false
+		}
+	}
 	if c.Listen == "" {
 		if n := c.Node(c.Self); n != nil && n.Overlay != "" {
 			c.Listen = net.JoinHostPort(n.Overlay, fmt.Sprint(c.APIPort))
@@ -131,7 +160,7 @@ func (c *Config) Defaults() {
 	}
 }
 
-func (c *Config) validate() error {
+func (c *Config) Validate() error {
 	if c.Node(c.Self) == nil {
 		return fmt.Errorf("self=%q 不在 nodes 里", c.Self)
 	}
@@ -144,6 +173,19 @@ func (c *Config) validate() error {
 			return fmt.Errorf("节点 %s 和 %s 的 ID 重复", o, n.Name)
 		}
 		seen[n.ID] = n.Name
+		if !n.IsLeaf() {
+			if n.Tunnel != nil {
+				return fmt.Errorf("节点 %s 有 tunnel 但没有 upstream", n.Name)
+			}
+			continue
+		}
+		if u := c.Node(n.Upstream); u == nil || u.IsLeaf() || u.Name == n.Name || !u.Backbone() {
+			return fmt.Errorf("专线入口 %s 的上游 %q 要是一个有公网地址的骨干节点", n.Name, n.Upstream)
+		}
+		t := n.Tunnel
+		if t == nil || t.Entry == "" || t.Exit == "" || t.From < 1 || t.To > 65535 || t.To <= t.From {
+			return fmt.Errorf("专线入口 %s 的 tunnel 不完整（entry、exit、from < to）", n.Name)
+		}
 	}
 	if c.WAN == "" {
 		return fmt.Errorf("没有设置 wan（公网网卡）")
@@ -163,6 +205,17 @@ func (c *Config) Node(name string) *Node {
 	return nil
 }
 
+// Leaves 返回挂在节点 up 下面的专线入口。
+func (c *Config) Leaves(up string) []Node {
+	var out []Node
+	for _, n := range c.Nodes {
+		if n.Upstream == up {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // Reserved 判断端口是否被保留。探测、中转探测和 API 端口总是保留。
 func (c *Config) IsReserved(proto string, port int) bool {
 	if proto == "udp" && (port == c.ProbePort || (port > c.RelayBase && port <= c.RelayBase+99)) {
@@ -179,29 +232,37 @@ func (c *Config) IsReserved(proto string, port int) bool {
 	return false
 }
 
-// ResolvePublic 把各节点的公网地址解析成 IPv4。解析失败的保留上次的结果。
+// ResolvePublic 把各节点的公网地址、专线入口和对端地址（EntryKey/ExitKey）解析成 IPv4。解析失败的保留上次的结果。
 func ResolvePublic(ctx context.Context, nodes []Node, prev map[string]netip.Addr) (map[string]netip.Addr, []string) {
 	out := map[string]netip.Addr{}
 	var errs []string
+	type item struct{ key, host, what string }
+	var items []item
 	for _, n := range nodes {
-		if n.Public == "" || n.Public == "-" {
-			continue
+		if n.Public != "" && n.Public != "-" {
+			items = append(items, item{n.Name, n.Public, n.Name})
 		}
-		if a, err := netip.ParseAddr(n.Public); err == nil && a.Is4() {
-			out[n.Name] = a
+		if n.IsLeaf() && n.Tunnel != nil {
+			items = append(items, item{EntryKey(n.Name), n.Tunnel.Entry, n.Name + " 的专线入口"},
+				item{ExitKey(n.Name), n.Tunnel.Exit, n.Name + " 的专线对端"})
+		}
+	}
+	for _, it := range items {
+		if a, err := netip.ParseAddr(it.host); err == nil && a.Is4() {
+			out[it.key] = a
 			continue
 		}
 		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		ips, err := net.DefaultResolver.LookupNetIP(cctx, "ip4", n.Public)
+		ips, err := net.DefaultResolver.LookupNetIP(cctx, "ip4", it.host)
 		cancel()
 		if err != nil || len(ips) == 0 {
-			if p, ok := prev[n.Name]; ok {
-				out[n.Name] = p
+			if p, ok := prev[it.key]; ok {
+				out[it.key] = p
 			}
-			errs = append(errs, fmt.Sprintf("解析 %s（%s）失败：%v", n.Name, n.Public, err))
+			errs = append(errs, fmt.Sprintf("解析 %s（%s）失败：%v", it.what, it.host, err))
 			continue
 		}
-		out[n.Name] = ips[0].Unmap()
+		out[it.key] = ips[0].Unmap()
 	}
 	return out, errs
 }

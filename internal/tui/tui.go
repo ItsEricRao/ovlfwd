@@ -114,7 +114,7 @@ type model struct {
 func Run(cfg *config.Config) error {
 	m := &model{cfg: cfg, states: map[string]*api.State{}, errs: map[string]string{}}
 	for _, n := range cfg.Nodes {
-		if api.Host(cfg, n) == "" {
+		if addr, _ := api.Addr(cfg, n); addr == "" {
 			continue
 		}
 		c := api.NewClient(cfg, n)
@@ -330,7 +330,7 @@ type svcForm struct {
 func (m *model) owners() []string {
 	var os []string
 	for _, n := range m.cfg.Nodes {
-		if n.Public != "" && n.Public != "-" {
+		if n.Backbone() { // 专线入口只能当入口
 			os = append(os, n.Name)
 		}
 	}
@@ -473,6 +473,7 @@ func (v formVals) service(old *services.Service) (services.Service, error) {
 	}
 	if old != nil {
 		s.Disabled = old.Disabled
+		s.TunnelPorts = old.TunnelPorts // 改服务不换专线端口（agent 会按入口增删）
 	}
 	return s, nil
 }
@@ -750,9 +751,12 @@ func (m *model) viewMatrix() string {
 		b.WriteString(pad(stBold.Render(from), 6))
 		for _, to := range ns {
 			var c string
+			fn, tn := m.cfg.Node(from), m.cfg.Node(to)
 			switch {
 			case from == to:
 				c = stRule.Render("·")
+			case tn.IsLeaf() || fn.IsLeaf() && fn.Upstream != to: // 专线入口只连上游
+				c = stRule.Render("—")
 			case m.states[from] == nil:
 				c = stDim.Render("?")
 			default:
@@ -777,6 +781,11 @@ func (m *model) viewMatrix() string {
 		stBad.Render("●") + stDim.Render(" ≥250 或丢包 ≥10%  ") + stKey.Render("*") + stDim.Render(" 走中转  ") +
 		stBad.Render("断") + stDim.Render(" 不通"))
 	b.WriteString("\n" + stDim.Render("±N  运营商按连接分路：大多数连接落在 数字±N 以内"))
+	for _, n := range m.cfg.Nodes {
+		if n.IsLeaf() {
+			b.WriteString("\n" + stDim.Render(fmt.Sprintf("%s 是专线入口：只经专线（%s）连 %s，那一格是专线的往返", n.Name, n.Tunnel.Entry, n.Upstream)))
+		}
+	}
 	out := m.panel(fmt.Sprintf("直连往返延迟 · ms · 行 → 列 · 最近 %d 个连接的平均", m.cfg.Sched.Flows), b.String()) + "\n"
 
 	var r strings.Builder
@@ -911,9 +920,14 @@ func (m *model) viewServices() string {
 	}
 	for _, n := range m.nodeNames() {
 		var line string
+		nn := m.cfg.Node(n)
 		switch {
 		case n == s.Owner:
 			line = stDim.Render("所在节点")
+		case nn.IsLeaf() && !s.IsEntry(n):
+			line = stDim.Render("不是入口")
+		case nn.IsLeaf():
+			line = m.leafLine(s, *nn)
 		case !s.IsEntry(n):
 			line = stDim.Render("不是入口（仍可给别人中转）")
 		case m.states[n] == nil:
@@ -942,6 +956,26 @@ func (m *model) viewServices() string {
 		d.WriteString(pad(m.nodeStyle(n).Render(n), 6) + line + "\n")
 	}
 	return out + "\n" + m.panel(fmt.Sprintf("%s · 各入口怎么到 %s", s.Name, s.Owner), d.String())
+}
+
+// leafLine：专线入口怎么到服务：专线到上游，再按上游的选路。
+func (m *model) leafLine(s services.Service, n config.Node) string {
+	q := s.TunnelPorts[n.Name]
+	if q == 0 {
+		return stWarn.Render("还没分到专线端口（" + n.Upstream + " 会自动分配）")
+	}
+	line := pad(stKey.Render("专线→"+n.Upstream), 9)
+	if r := m.route(n.Name, n.Upstream); r != nil && len(r.Paths) > 0 {
+		line += cell(r.Paths[0]) + stDim.Render(" ms")
+	} else {
+		line += stDim.Render("?")
+	}
+	if s.Owner != n.Upstream {
+		if r := m.route(n.Upstream, s.Owner); r != nil {
+			line += stDim.Render(" · 再"+sched.Label(r.Current)+" ") + cell(pathOf(*r, r.Current)) + stDim.Render(" ms")
+		}
+	}
+	return line + stDim.Render(fmt.Sprintf("（专线端口 %d）", q))
 }
 
 func (m *model) viewLogs() string {

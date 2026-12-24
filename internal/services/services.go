@@ -3,6 +3,7 @@ package services
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -24,6 +25,8 @@ type Service struct {
 	Disabled bool     `json:"disabled,omitempty"`
 	// 入口节点用户态转发并在连接开头加 PROXY v2 头，后端能拿到用户的真实 IP（只支持 tcp；后端要打开 PROXY 协议支持）
 	ProxyProtocol bool `json:"proxy_protocol,omitempty"`
+	// 专线入口节点 → 分给这个服务的专线端口（自动分配，见 AssignTunnelPorts）
+	TunnelPorts map[string]int `json:"tunnel_ports,omitempty"`
 }
 
 type Doc struct {
@@ -79,6 +82,9 @@ func Validate(d Doc, c *config.Config) error {
 		if n == nil {
 			return fmt.Errorf("%s：节点 %q 不存在", s.Name, s.Owner)
 		}
+		if n.IsLeaf() {
+			return fmt.Errorf("%s：%s 是专线入口，只能当入口，不能当所在节点", s.Name, s.Owner)
+		}
 		if n.Public == "" || n.Public == "-" {
 			return fmt.Errorf("%s：节点 %s 没有公网地址，不能发布服务", s.Name, s.Owner)
 		}
@@ -111,8 +117,114 @@ func Validate(d Doc, c *config.Config) error {
 				return fmt.Errorf("%s：入口节点 %q 不存在", s.Name, e)
 			}
 		}
+		for l, q := range s.TunnelPorts {
+			ln := c.Node(l)
+			if ln == nil || !ln.IsLeaf() {
+				return fmt.Errorf("%s：%q 不是专线入口，不能分专线端口", s.Name, l)
+			}
+			if q <= ln.Tunnel.From || q > ln.Tunnel.To {
+				return fmt.Errorf("%s：%s 的专线端口 %d 不在 %d–%d 里", s.Name, l, q, ln.Tunnel.From+1, ln.Tunnel.To)
+			}
+			k := "#" + l + "/" + strconv.Itoa(q) // 和 tcp/udp 端口分开记
+			if o, ok := ports[k]; ok {
+				return fmt.Errorf("%s：%s 的专线端口 %d 已经分给了 %s", s.Name, l, q, o)
+			}
+			ports[k] = s.Name
+		}
 	}
 	return nil
+}
+
+// NeedsTunnel：服务要不要经专线入口 leaf 进来（leaf 是它的入口；停用的也保留端口，重新启用不会换）。
+func NeedsTunnel(s Service, leaf string) bool { return s.Owner != leaf && s.IsEntry(leaf) }
+
+// AssignTunnelPorts 给每个以专线入口为入口的服务分一个专线端口：已有的保留，缺的取最小的空闲端口，
+// 不再需要的去掉。结果只取决于服务表本身，哪个节点算都一样。返回有没有改动，以及端口用完、没分到的服务。
+// 会改 d.Services 里的 TunnelPorts（先复制再改，不影响别处共用的 map）。
+func AssignTunnelPorts(d *Doc, c *config.Config) (changed bool, full []string) {
+	set := func(s *Service, leaf string, q int) {
+		m := maps.Clone(s.TunnelPorts)
+		if q == 0 {
+			delete(m, leaf)
+		} else {
+			if m == nil {
+				m = map[string]int{}
+			}
+			m[leaf] = q
+		}
+		if len(m) == 0 {
+			m = nil
+		}
+		s.TunnelPorts = m
+		changed = true
+	}
+	for i := range d.Services { // 去掉不是专线入口的
+		for l := range d.Services[i].TunnelPorts {
+			if n := c.Node(l); n == nil || !n.IsLeaf() {
+				set(&d.Services[i], l, 0)
+			}
+		}
+	}
+	for _, ln := range c.Nodes {
+		if !ln.IsLeaf() {
+			continue
+		}
+		l, t := ln.Name, ln.Tunnel
+		used := map[int]bool{}
+		for i := range d.Services {
+			s := &d.Services[i]
+			q, ok := s.TunnelPorts[l]
+			if !ok {
+				continue
+			}
+			if !NeedsTunnel(*s, l) || q <= t.From || q > t.To || used[q] {
+				set(s, l, 0)
+				continue
+			}
+			used[q] = true
+		}
+		for i := range d.Services {
+			s := &d.Services[i]
+			if _, ok := s.TunnelPorts[l]; ok || !NeedsTunnel(*s, l) {
+				continue
+			}
+			q := 0
+			for p := t.From + 1; p <= t.To; p++ {
+				if !used[p] {
+					q = p
+					break
+				}
+			}
+			if q == 0 {
+				full = append(full, s.Name)
+				continue
+			}
+			used[q] = true
+			set(s, l, q)
+		}
+	}
+	return changed, full
+}
+
+// CarryTunnelPorts：管理端提交的服务表里没写专线端口的服务，沿用 prev 里同名服务的端口（改服务不换端口）。
+func CarryTunnelPorts(d *Doc, prev Doc) {
+	old := map[string]map[string]int{}
+	for _, s := range prev.Services {
+		old[s.Name] = s.TunnelPorts
+	}
+	for i := range d.Services {
+		s := &d.Services[i]
+		for l, q := range old[s.Name] {
+			if _, ok := s.TunnelPorts[l]; !ok {
+				m := maps.Clone(s.TunnelPorts)
+				if m == nil {
+					m = map[string]int{}
+				}
+				m[l] = q
+				s.TunnelPorts = m
+			}
+		}
+	}
 }
 
 func DocPath(c *config.Config) string { return filepath.Join(c.StateDir, "services.json") }

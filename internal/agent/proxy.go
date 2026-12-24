@@ -11,6 +11,9 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/ItsEricRao/ovlfwd/internal/config"
+	"github.com/ItsEricRao/ovlfwd/internal/services"
 )
 
 // PROXY 协议（服务的 proxy_protocol 打开时）：
@@ -74,6 +77,20 @@ func (a *Agent) proxyUpstream(port uint16) (string, netip.AddrPort, error) {
 	for _, s := range a.doc.Services {
 		if s.Disabled || !s.ProxyProtocol || s.Port != int(port) {
 			continue
+		}
+		if sn := a.cfg.Node(self); sn.IsLeaf() { // 专线入口：经专线连到上游，用分到的专线端口
+			if !services.NeedsTunnel(s, self) {
+				continue
+			}
+			q := s.TunnelPorts[self]
+			ea, ok := a.addrs[config.EntryKey(self)]
+			switch {
+			case q == 0:
+				return s.Name, netip.AddrPort{}, fmt.Errorf("%s 还没分到专线端口", s.Name)
+			case !ok:
+				return s.Name, netip.AddrPort{}, fmt.Errorf("专线入口 %s 还没解析出来", sn.Tunnel.Entry)
+			}
+			return s.Name, netip.AddrPortFrom(ea, uint16(q)), nil
 		}
 		if s.Owner == self { // 所在节点自己当入口：直接连目标
 			if t, _ := s.TargetAddr(); t.IsValid() {
